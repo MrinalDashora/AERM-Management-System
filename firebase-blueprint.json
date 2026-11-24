@@ -1,0 +1,415 @@
+{
+  "entities": {
+    "SystemConfig": {
+      "title": "SystemConfig",
+      "description": "Global organization configuration including strict Owner anchor, Tech Members, and Maintenance Mode.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "description": "Firebase Auth UID of the organization Owner." },
+        "ownerEmail": { "type": "string", "description": "Verified email of the organization Owner (tanujkumar2405@gmail.com)." },
+        "maintenanceMode": { "type": "boolean", "description": "Whether global Maintenance Mode is enabled." },
+        "maintenanceMessage": { "type": "string", "description": "Message shown to regular users when Maintenance Mode is enabled." },
+        "techMemberUids": { "type": "array", "description": "Bounded list of designated Tech Member UIDs authorized to toggle Maintenance Mode." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["ownerUid", "ownerEmail", "maintenanceMode", "maintenanceMessage", "techMemberUids", "createdAt", "updatedAt"]
+    },
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Global authentication anchor and workspace passcode hash for a signed-in Google account.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "isGlobalOwner": { "type": "boolean" },
+        "passcodeHash": { "type": "string" },
+        "passcodeSalt": { "type": "string" },
+        "passcodeVersion": { "type": "integer" },
+        "activeWorkspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "isGlobalOwner", "passcodeHash", "passcodeSalt", "passcodeVersion", "activeWorkspaceId", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMeta": {
+      "title": "WorkspaceMeta",
+      "description": "Metadata and Admin-created team registry for the AERM workspace.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "name": { "type": "string" },
+        "teamIds": { "type": "array" },
+        "teamNames": { "type": "array" },
+        "adminUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "name", "teamIds", "teamNames", "adminUids", "createdAt", "updatedAt"]
+    },
+    "MemberSlot": {
+      "title": "MemberSlot",
+      "description": "Workspace-scoped unique alphanumeric ID slot pre-provisioned by an Admin, Core, or Owner.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "memberIdDisplay": { "type": "string" },
+        "memberIdNormalized": { "type": "string" },
+        "teamId": { "type": "string" },
+        "teamName": { "type": "string" },
+        "role": { "type": "string", "enum": ["owner", "admin", "core", "team_head", "leader", "member"] },
+        "designation": { "type": "string" },
+        "isTechMember": { "type": "boolean" },
+        "assignedEmail": { "type": "string" },
+        "claimedByUid": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "workspaceAdminUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "memberIdDisplay", "memberIdNormalized", "teamId", "teamName", "role", "designation", "isTechMember", "claimedByUid", "createdByUid", "workspaceAdminUids", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMembership": {
+      "title": "WorkspaceMembership",
+      "description": "Authoritative RBAC record for a member in AERM with primary team and multi-team memberships.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "memberIdDisplay": { "type": "string" },
+        "memberIdNormalized": { "type": "string" },
+        "teamId": { "type": "string" },
+        "teamName": { "type": "string" },
+        "teamIds": { "type": "array" },
+        "teamNames": { "type": "array" },
+        "role": { "type": "string", "enum": ["owner", "admin", "core", "team_head", "leader", "member"] },
+        "isTechMember": { "type": "boolean" },
+        "designation": { "type": "string" },
+        "displayName": { "type": "string" },
+        "email": { "type": "string" },
+        "allowedViewerUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "workspaceId", "memberIdDisplay", "memberIdNormalized", "teamId", "teamName", "role", "isTechMember", "designation", "displayName", "email", "allowedViewerUids", "createdAt", "updatedAt"]
+    },
+    "MemberPrivatePii": {
+      "title": "MemberPrivatePii",
+      "description": "Strictly isolated member PII within AERM (10-digit phone max, 12-digit Aadhaar max).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "fullName": { "type": "string" },
+        "email": { "type": "string" },
+        "phoneNumber": { "type": "string" },
+        "aadhaarNumber": { "type": "string" },
+        "dateOfBirth": { "type": "string" },
+        "designation": { "type": "string" },
+        "teamName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "workspaceId", "fullName", "email", "phoneNumber", "aadhaarNumber", "dateOfBirth", "designation", "teamName", "createdAt", "updatedAt"]
+    },
+    "WorkspaceTask": {
+      "title": "WorkspaceTask",
+      "description": "Team-isolated task with customizable checkpoints and real-time progress.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "teamId": { "type": "string" },
+        "teamName": { "type": "string" },
+        "assigneeUids": { "type": "array" },
+        "assigneeNames": { "type": "array" },
+        "allowedViewerUids": { "type": "array" },
+        "deadlineEpochMs": { "type": "integer" },
+        "requiredHours": { "type": "integer" },
+        "status": { "type": "string", "enum": ["not_started", "ongoing", "completed"] },
+        "checkpointIds": { "type": "array" },
+        "checkpointTitles": { "type": "array" },
+        "checkpointDoneFlags": { "type": "array" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "title", "description", "teamId", "teamName", "assigneeUids", "assigneeNames", "allowedViewerUids", "deadlineEpochMs", "requiredHours", "status", "checkpointIds", "checkpointTitles", "checkpointDoneFlags", "createdByUid", "createdByName", "createdAt", "updatedAt"]
+    },
+    "FeedPost": {
+      "title": "FeedPost",
+      "description": "Live Stream activity & document submission shared within AERM.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "authorUid": { "type": "string" },
+        "authorName": { "type": "string" },
+        "teamId": { "type": "string" },
+        "teamName": { "type": "string" },
+        "caption": { "type": "string" },
+        "linkedTaskId": { "type": "string" },
+        "fileName": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "sizeBytes": { "type": "integer" },
+        "driveFileId": { "type": "string" },
+        "driveWebUrl": { "type": "string" },
+        "storageOwnerEmail": { "type": "string" },
+        "allowedViewerUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "authorUid", "authorName", "teamId", "teamName", "caption", "fileName", "mimeType", "sizeBytes", "driveFileId", "driveWebUrl", "storageOwnerEmail", "allowedViewerUids", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMeeting": {
+      "title": "WorkspaceMeeting",
+      "description": "Scheduled meeting in AERM with platform link and team targeting.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "subject": { "type": "string" },
+        "description": { "type": "string" },
+        "platform": { "type": "string", "enum": ["google_meet", "zoom", "other"] },
+        "meetingLink": { "type": "string" },
+        "scheduledAtEpochMs": { "type": "integer" },
+        "organizerUid": { "type": "string" },
+        "organizerName": { "type": "string" },
+        "scope": { "type": "string", "enum": ["all_teams", "specific_team"] },
+        "targetTeamId": { "type": "string" },
+        "targetTeamName": { "type": "string" },
+        "allowedViewerUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "subject", "description", "platform", "meetingLink", "scheduledAtEpochMs", "organizerUid", "organizerName", "scope", "targetTeamId", "targetTeamName", "allowedViewerUids", "createdAt", "updatedAt"]
+    },
+    "MeetingRequest": {
+      "title": "MeetingRequest",
+      "description": "Meeting scheduling request submitted by a Team Leader for Team Head or Admin approval.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "requestedByUid": { "type": "string" },
+        "requestedByName": { "type": "string" },
+        "teamId": { "type": "string" },
+        "teamName": { "type": "string" },
+        "subject": { "type": "string" },
+        "description": { "type": "string" },
+        "platform": { "type": "string", "enum": ["google_meet", "zoom", "other"] },
+        "meetingLink": { "type": "string" },
+        "scheduledAtEpochMs": { "type": "integer" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "reviewedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "requestedByUid", "requestedByName", "teamId", "teamName", "subject", "description", "platform", "meetingLink", "scheduledAtEpochMs", "status", "reviewedByUid", "createdAt", "updatedAt"]
+    },
+    "WorkspaceNotification": {
+      "title": "WorkspaceNotification",
+      "description": "Targeted in-app notification for a specific member within AERM.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "recipientUid": { "type": "string" },
+        "senderUid": { "type": "string" },
+        "teamId": { "type": "string" },
+        "type": { "type": "string", "enum": ["task", "meeting", "meeting_request", "announcement", "member_request", "security", "system"] },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "referenceId": { "type": "string" },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "recipientUid", "senderUid", "teamId", "type", "title", "body", "referenceId", "isRead", "createdAt", "updatedAt"]
+    },
+    "OtpChallenge": {
+      "title": "OtpChallenge",
+      "description": "Short-lived hashed OTP verification record owned by the requesting user.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "targetEmail": { "type": "string" },
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "purpose": { "type": "string", "enum": ["login", "register", "reset_passcode"] },
+        "otpHash": { "type": "string" },
+        "otpSalt": { "type": "string" },
+        "attempts": { "type": "integer" },
+        "verified": { "type": "boolean" },
+        "expiresAtEpochMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "targetEmail", "workspaceId", "purpose", "otpHash", "otpSalt", "attempts", "verified", "expiresAtEpochMs", "createdAt", "updatedAt"]
+    },
+    "EmailOutboxRecord": {
+      "title": "EmailOutboxRecord",
+      "description": "Email delivery log and preview record for Gemini-generated SMTP dispatches.",
+      "type": "object",
+      "properties": {
+        "senderUid": { "type": "string" },
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "recipientEmails": { "type": "array" },
+        "subject": { "type": "string" },
+        "body": { "type": "string" },
+        "category": { "type": "string", "enum": ["invite", "welcome", "task", "meeting", "otp", "password_reset"] },
+        "deliveryStatus": { "type": "string", "enum": ["sent", "preview_only", "failed"] },
+        "errorDetail": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderUid", "workspaceId", "recipientEmails", "subject", "body", "category", "deliveryStatus", "createdAt", "updatedAt"]
+    },
+    "MemberJoinRequest": {
+      "title": "MemberJoinRequest",
+      "description": "Member addition request submitted by a Team Head for Admin approval.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "requestedByUid": { "type": "string" },
+        "requestedByName": { "type": "string" },
+        "teamId": { "type": "string" },
+        "teamName": { "type": "string" },
+        "memberIdDisplay": { "type": "string" },
+        "memberIdNormalized": { "type": "string" },
+        "assignedEmail": { "type": "string" },
+        "designation": { "type": "string" },
+        "requestedRole": { "type": "string", "enum": ["member", "leader"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "reviewedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "requestedByUid", "requestedByName", "teamId", "teamName", "memberIdDisplay", "memberIdNormalized", "assignedEmail", "designation", "requestedRole", "status", "reviewedByUid", "createdAt", "updatedAt"]
+    },
+    "DepartmentInfo": {
+      "title": "DepartmentInfo",
+      "description": "Department description and guidelines manageable by Admin or the department's own Head.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "teamId": { "type": "string" },
+        "teamName": { "type": "string" },
+        "description": { "type": "string" },
+        "guidelines": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "teamId", "teamName", "description", "guidelines", "updatedByUid", "updatedByName", "createdAt", "updatedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Daily attendance record scoped by user, team/department, or workspace.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "uid": { "type": "string" },
+        "displayName": { "type": "string" },
+        "teamId": { "type": "string" },
+        "teamName": { "type": "string" },
+        "dateKey": { "type": "string" },
+        "status": { "type": "string", "enum": ["present", "remote", "half_day", "leave"] },
+        "note": { "type": "string" },
+        "markedByUid": { "type": "string" },
+        "markedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "uid", "displayName", "teamId", "teamName", "dateKey", "status", "note", "markedByUid", "markedByName", "createdAt", "updatedAt"]
+    },
+    "WorkspaceAnnouncement": {
+      "title": "WorkspaceAnnouncement",
+      "description": "Official workspace or department announcement.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["aerm_main"] },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "scope": { "type": "string", "enum": ["all_teams", "specific_team"] },
+        "targetTeamId": { "type": "string" },
+        "targetTeamName": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorRole": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "title", "body", "scope", "targetTeamId", "targetTeamName", "authorUid", "authorName", "authorRole", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/systemConfig/{configId}": {
+      "schema": { "$ref": "#/entities/SystemConfig" },
+      "description": "Global system config document at /systemConfig/global."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Global account anchor and workspace passcode credentials."
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMeta" },
+      "description": "Workspace metadata for aerm_main."
+    },
+    "/workspaces/{workspaceId}/memberSlots/{normalizedMemberId}": {
+      "schema": { "$ref": "#/entities/MemberSlot" },
+      "description": "Pre-provisioned flexible alphanumeric ID slots in AERM."
+    },
+    "/workspaces/{workspaceId}/memberships/{memberUid}": {
+      "schema": { "$ref": "#/entities/WorkspaceMembership" },
+      "description": "Authoritative RBAC membership in AERM."
+    },
+    "/workspaces/{workspaceId}/memberships/{memberUid}/private/{docId}": {
+      "schema": { "$ref": "#/entities/MemberPrivatePii" },
+      "description": "Isolated member PII subdocument at private/pii."
+    },
+    "/workspaces/{workspaceId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/WorkspaceTask" },
+      "description": "Team-isolated tasks and checkpoints within AERM."
+    },
+    "/workspaces/{workspaceId}/feedPosts/{postId}": {
+      "schema": { "$ref": "#/entities/FeedPost" },
+      "description": "Live Stream document submission feed within AERM."
+    },
+    "/workspaces/{workspaceId}/meetings/{meetingId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMeeting" },
+      "description": "Meetings scheduled within AERM."
+    },
+    "/workspaces/{workspaceId}/meetingRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/MeetingRequest" },
+      "description": "Meeting scheduling requests submitted by Team Leaders for Team Head/Admin approval."
+    },
+    "/workspaces/{workspaceId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/WorkspaceNotification" },
+      "description": "Targeted user notifications within AERM."
+    },
+    "/workspaces/{workspaceId}/memberRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/MemberJoinRequest" },
+      "description": "Member addition requests from Team Heads awaiting Admin review."
+    },
+    "/workspaces/{workspaceId}/departments/{teamId}": {
+      "schema": { "$ref": "#/entities/DepartmentInfo" },
+      "description": "Department descriptions and guidelines."
+    },
+    "/workspaces/{workspaceId}/attendance/{attendanceId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Daily member attendance records."
+    },
+    "/workspaces/{workspaceId}/announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/WorkspaceAnnouncement" },
+      "description": "Workspace and department announcements."
+    },
+    "/otpChallenges/{challengeId}": {
+      "schema": { "$ref": "#/entities/OtpChallenge" },
+      "description": "Salted OTP verification challenges."
+    },
+    "/emailOutbox/{emailId}": {
+      "schema": { "$ref": "#/entities/EmailOutboxRecord" },
+      "description": "Audit log and preview of Gemini-drafted SMTP emails."
+    }
+  }
+}

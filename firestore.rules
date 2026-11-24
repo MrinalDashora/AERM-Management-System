@@ -1,0 +1,1370 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Helpers
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidWorkspaceId(wsId) {
+      return wsId == 'aerm_main';
+    }
+
+    function isDesignatedOwnerEmail() {
+      return isSignedIn() &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'tanujkumar2405@gmail.com' &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isValidNormalizedMemberId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 40 && id.matches('^[A-Z0-9\\-]+$');
+    }
+
+    function isValidDisplayMemberId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 40 && id.matches('^[a-zA-Z0-9\\-]+$');
+    }
+
+    function isValidRole(role) {
+      return role in ['owner', 'admin', 'core', 'team_head', 'leader', 'member'];
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time + duration.value(5, 'm');
+    }
+
+    function isStringBounded(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isStringListBounded(listVal, maxLen) {
+      return listVal is list && listVal.size() <= maxLen && (listVal.size() == 0 || listVal[0] is string);
+    }
+
+    function isGlobalOwner() {
+      return isSignedIn() && (
+        (exists(/databases/$(database)/documents/systemConfig/global) &&
+          get(/databases/$(database)/documents/systemConfig/global).data.ownerUid == request.auth.uid) ||
+        isDesignatedOwnerEmail()
+      );
+    }
+
+    function isTechMember() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/systemConfig/global) &&
+        (request.auth.uid in get(/databases/$(database)/documents/systemConfig/global).data.techMemberUids);
+    }
+
+    function isTechTeamLabel(val) {
+      return val is string && val.lower().matches('.*tech.*');
+    }
+
+    function roleInMembershipForTeam(m, tid) {
+      return m.role in ['owner', 'admin', 'core']
+        ? m.role
+        : (('teamRoles' in m && m.teamRoles is map && tid in m.teamRoles)
+            ? m.teamRoles[tid]
+            : m.role);
+    }
+
+    function isTechTeamHead() {
+      let mPath = /databases/$(database)/documents/workspaces/aerm_main/memberships/$(request.auth.uid);
+      return isSignedIn() &&
+        exists(mPath) && (
+          ((isTechTeamLabel(get(mPath).data.teamId) || isTechTeamLabel(get(mPath).data.teamName)) &&
+            roleInMembershipForTeam(get(mPath).data, get(mPath).data.teamId) == 'team_head') ||
+          ('teamIds' in get(mPath).data && get(mPath).data.teamIds is list && (
+            ('tech' in get(mPath).data.teamIds && roleInMembershipForTeam(get(mPath).data, 'tech') == 'team_head') ||
+            ('tech_team' in get(mPath).data.teamIds && roleInMembershipForTeam(get(mPath).data, 'tech_team') == 'team_head') ||
+            ('technology' in get(mPath).data.teamIds && roleInMembershipForTeam(get(mPath).data, 'technology') == 'team_head') ||
+            ('technical' in get(mPath).data.teamIds && roleInMembershipForTeam(get(mPath).data, 'technical') == 'team_head') ||
+            ('technical_team' in get(mPath).data.teamIds && roleInMembershipForTeam(get(mPath).data, 'technical_team') == 'team_head')
+          ))
+        );
+    }
+
+    function isWorkspaceMember(wsId) {
+      return isSignedIn() &&
+        isValidWorkspaceId(wsId) &&
+        exists(/databases/$(database)/documents/workspaces/$(wsId)/memberships/$(request.auth.uid));
+    }
+
+    function memberRole(wsId) {
+      return get(/databases/$(database)/documents/workspaces/$(wsId)/memberships/$(request.auth.uid)).data.role;
+    }
+
+    function memberRoleForTeam(wsId, tid) {
+      let m = get(/databases/$(database)/documents/workspaces/$(wsId)/memberships/$(request.auth.uid)).data;
+      return roleInMembershipForTeam(m, tid);
+    }
+
+    function memberTeam(wsId) {
+      return get(/databases/$(database)/documents/workspaces/$(wsId)/memberships/$(request.auth.uid)).data.teamId;
+    }
+
+    function inMemberTeam(wsId, tid) {
+      let m = get(/databases/$(database)/documents/workspaces/$(wsId)/memberships/$(request.auth.uid)).data;
+      return m.teamId == tid || ('teamIds' in m && m.teamIds is list && (tid in m.teamIds));
+    }
+
+    function isWorkspaceAdminOrOwner(wsId) {
+      return isGlobalOwner() || (isWorkspaceMember(wsId) && memberRole(wsId) in ['owner', 'admin']);
+    }
+
+    function isUidWorkspaceAdminOrOwner(wsId, targetUid) {
+      return (exists(/databases/$(database)/documents/systemConfig/global) &&
+        get(/databases/$(database)/documents/systemConfig/global).data.ownerUid == targetUid) ||
+        (exists(/databases/$(database)/documents/workspaces/$(wsId)) &&
+        (targetUid in get(/databases/$(database)/documents/workspaces/$(wsId)).data.adminUids)) ||
+        (exists(/databases/$(database)/documents/workspaces/$(wsId)/memberships/$(targetUid)) &&
+        get(/databases/$(database)/documents/workspaces/$(wsId)/memberships/$(targetUid)).data.role in ['owner', 'admin']);
+    }
+
+    function isWorkspaceCore(wsId) {
+      return isWorkspaceMember(wsId) && memberRole(wsId) == 'core';
+    }
+
+    function isWorkspaceTeamHead(wsId, teamId) {
+      return isWorkspaceMember(wsId) &&
+        inMemberTeam(wsId, teamId) &&
+        memberRoleForTeam(wsId, teamId) == 'team_head';
+    }
+
+    function matchesMemberSlotData(slotData, data) {
+      return (!('claimedByUid' in slotData) || slotData.claimedByUid == '' || slotData.claimedByUid == request.auth.uid) &&
+        slotData.role == data.role &&
+        (!('designation' in slotData) || slotData.designation == '' || slotData.designation == data.designation) &&
+        slotData.teamId == data.teamId &&
+        ((!('isTechMember' in slotData) && data.isTechMember == false) ||
+          (('isTechMember' in slotData) && slotData.isTechMember == data.isTechMember));
+    }
+
+    function matchesMemberSlot(wsId, data) {
+      let slotPath = /databases/$(database)/documents/workspaces/$(wsId)/memberSlots/$(data.memberIdNormalized);
+      return exists(slotPath) && matchesMemberSlotData(get(slotPath).data, data);
+    }
+
+    function isSelfProfileUpdate(data, prev) {
+      return data.memberIdNormalized == prev.memberIdNormalized &&
+        data.memberIdDisplay == prev.memberIdDisplay &&
+        data.role == prev.role &&
+        data.designation == prev.designation &&
+        data.teamId == prev.teamId &&
+        (!('teamRoles' in data) || (('teamRoles' in prev) && data.teamRoles == prev.teamRoles)) &&
+        (!('isTechMember' in prev) ? data.isTechMember == false : data.isTechMember == prev.isTechMember) &&
+        (!('email' in prev) || data.email == prev.email) &&
+        data.diff(prev).addedKeys().hasOnly(['displayName', 'photoBase64', 'teamIds', 'teamNames', 'isTechMember', 'createdAt', 'updatedAt']) &&
+        data.diff(prev).changedKeys().hasOnly(['displayName', 'photoBase64', 'updatedAt']);
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Schema Validators
+    // -------------------------------------------------------------------------
+    function isValidSystemConfig(data) {
+      return data.keys().hasAll(['ownerUid', 'ownerEmail', 'maintenanceMode', 'maintenanceMessage', 'techMemberUids', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'ownerEmail', 'maintenanceMode', 'maintenanceMessage', 'techMemberUids', 'otaManifestUrl', 'latestVersionName', 'latestVersionCode', 'minSupportedVersionCode', 'mandatoryUpdate', 'releaseNotes', 'apkDownloadUrl', 'apkSha256', 'createdAt', 'updatedAt']) &&
+        isStringBounded(data.ownerUid, 1, 128) &&
+        isStringBounded(data.ownerEmail, 3, 120) &&
+        data.maintenanceMode is bool &&
+        isStringBounded(data.maintenanceMessage, 0, 500) &&
+        isStringListBounded(data.techMemberUids, 10) &&
+        (!('otaManifestUrl' in data) || isStringBounded(data.otaManifestUrl, 0, 500)) &&
+        (!('latestVersionName' in data) || isStringBounded(data.latestVersionName, 0, 40)) &&
+        (!('latestVersionCode' in data) || (data.latestVersionCode is int && data.latestVersionCode >= 0 && data.latestVersionCode <= 1000000)) &&
+        (!('minSupportedVersionCode' in data) || (data.minSupportedVersionCode is int && data.minSupportedVersionCode >= 0 && data.minSupportedVersionCode <= 1000000)) &&
+        (!('mandatoryUpdate' in data) || data.mandatoryUpdate is bool) &&
+        (!('releaseNotes' in data) || isStringBounded(data.releaseNotes, 0, 2000)) &&
+        (!('apkDownloadUrl' in data) || isStringBounded(data.apkDownloadUrl, 0, 500)) &&
+        (!('apkSha256' in data) || isStringBounded(data.apkSha256, 0, 128)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'isGlobalOwner', 'passcodeHash', 'passcodeSalt', 'passcodeVersion', 'activeWorkspaceId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'photoBase64', 'isGlobalOwner', 'passcodeHash', 'passcodeSalt', 'passcodeVersion', 'activeWorkspaceId', 'createdAt', 'updatedAt']) &&
+        data.uid == userId &&
+        isStringBounded(data.email, 3, 120) &&
+        isStringBounded(data.displayName, 1, 100) &&
+        (!('photoBase64' in data) || data.photoBase64 == null || isStringBounded(data.photoBase64, 0, 260000)) &&
+        data.isGlobalOwner is bool &&
+        isStringBounded(data.passcodeHash, 0, 256) &&
+        isStringBounded(data.passcodeSalt, 0, 128) &&
+        data.passcodeVersion is int && data.passcodeVersion >= 1 &&
+        isValidWorkspaceId(data.activeWorkspaceId) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidWorkspaceMeta(data, wsId) {
+      return data.keys().hasAll(['workspaceId', 'name', 'teamIds', 'teamNames', 'adminUids', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'name', 'teamIds', 'teamNames', 'adminUids', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        isStringBounded(data.name, 2, 60) &&
+        isStringListBounded(data.teamIds, 30) &&
+        data.teamIds.size() >= 0 &&
+        isStringListBounded(data.teamNames, 30) &&
+        data.teamIds.size() == data.teamNames.size() &&
+        isStringListBounded(data.adminUids, 50) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMemberSlot(data, wsId, slotId) {
+      return data.keys().hasAll(['workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'role', 'designation', 'isTechMember', 'claimedByUid', 'createdByUid', 'workspaceAdminUids', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'role', 'designation', 'isTechMember', 'assignedEmail', 'claimedByUid', 'createdByUid', 'workspaceAdminUids', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        data.memberIdNormalized == slotId &&
+        isValidNormalizedMemberId(data.memberIdNormalized) &&
+        isValidDisplayMemberId(data.memberIdDisplay) &&
+        isStringBounded(data.teamId, 1, 60) &&
+        isStringBounded(data.teamName, 1, 80) &&
+        isValidRole(data.role) &&
+        isStringBounded(data.designation, 1, 100) &&
+        data.isTechMember is bool &&
+        (!('assignedEmail' in data) || data.assignedEmail == null || isStringBounded(data.assignedEmail, 0, 120)) &&
+        isStringBounded(data.claimedByUid, 0, 128) &&
+        isStringBounded(data.createdByUid, 1, 128) &&
+        isStringListBounded(data.workspaceAdminUids, 50) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidWorkspaceMembership(data, wsId, memberUid) {
+      return data.keys().hasAll(['uid', 'workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'role', 'isTechMember', 'designation', 'displayName', 'email', 'allowedViewerUids', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'teamIds', 'teamNames', 'teamRoles', 'role', 'isTechMember', 'designation', 'displayName', 'photoBase64', 'email', 'allowedViewerUids', 'createdAt', 'updatedAt']) &&
+        data.uid == memberUid &&
+        data.workspaceId == wsId &&
+        isValidDisplayMemberId(data.memberIdDisplay) &&
+        isValidNormalizedMemberId(data.memberIdNormalized) &&
+        isStringBounded(data.teamId, 1, 60) &&
+        isStringBounded(data.teamName, 1, 80) &&
+        (!('teamIds' in data) || isStringListBounded(data.teamIds, 10)) &&
+        (!('teamNames' in data) || isStringListBounded(data.teamNames, 10)) &&
+        (!('teamIds' in data) || !('teamNames' in data) || data.teamIds.size() == data.teamNames.size()) &&
+        (!('teamRoles' in data) || (data.teamRoles is map && data.teamRoles.size() <= 10)) &&
+        isValidRole(data.role) &&
+        data.isTechMember is bool &&
+        isStringBounded(data.designation, 1, 100) &&
+        isStringBounded(data.displayName, 1, 100) &&
+        (!('photoBase64' in data) || data.photoBase64 == null || isStringBounded(data.photoBase64, 0, 260000)) &&
+        isStringBounded(data.email, 3, 120) &&
+        isStringListBounded(data.allowedViewerUids, 200) &&
+        (memberUid in data.allowedViewerUids) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMemberPrivatePii(data, wsId, memberUid) {
+      return data.keys().hasAll(['uid', 'workspaceId', 'fullName', 'email', 'phoneNumber', 'aadhaarNumber', 'dateOfBirth', 'designation', 'teamName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'workspaceId', 'fullName', 'email', 'phoneNumber', 'aadhaarNumber', 'dateOfBirth', 'designation', 'teamName', 'createdAt', 'updatedAt']) &&
+        data.uid == memberUid &&
+        data.workspaceId == wsId &&
+        isStringBounded(data.fullName, 1, 100) &&
+        isStringBounded(data.email, 3, 120) &&
+        data.phoneNumber is string &&
+        (data.phoneNumber.size() == 0 || (data.phoneNumber.size() >= 6 && data.phoneNumber.size() <= 10 && data.phoneNumber.matches('^[0-9]+$'))) &&
+        data.aadhaarNumber is string &&
+        (data.aadhaarNumber.size() == 0 || (data.aadhaarNumber.size() <= 12 && data.aadhaarNumber.matches('^[0-9]+$'))) &&
+        isStringBounded(data.dateOfBirth, 0, 20) &&
+        isStringBounded(data.designation, 1, 100) &&
+        isStringBounded(data.teamName, 1, 80) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidTask(data, wsId) {
+      return data.keys().hasOnly(['workspaceId', 'title', 'description', 'teamId', 'teamName', 'assigneeUids', 'assigneeNames', 'allowedViewerUids', 'deadlineEpochMs', 'requiredHours', 'status', 'checkpointIds', 'checkpointTitles', 'checkpointDoneFlags', 'acceptedByUids', 'acceptedAtByUid', 'requiresAcceptance', 'isPriority', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        isStringBounded(data.title, 1, 140) &&
+        isStringBounded(data.description, 0, 2000) &&
+        isStringBounded(data.teamId, 1, 60) &&
+        isStringBounded(data.teamName, 1, 80) &&
+        isStringListBounded(data.assigneeUids, 50) &&
+        isStringListBounded(data.assigneeNames, 50) &&
+        isStringListBounded(data.allowedViewerUids, 200) &&
+        data.deadlineEpochMs is int && data.deadlineEpochMs >= 0 &&
+        data.requiredHours is int && data.requiredHours >= 0 && data.requiredHours <= 5000 &&
+        data.status in ['not_started', 'ongoing', 'completed'] &&
+        isStringListBounded(data.checkpointIds, 30) &&
+        isStringListBounded(data.checkpointTitles, 30) &&
+        data.checkpointDoneFlags is list && data.checkpointDoneFlags.size() <= 30 &&
+        data.checkpointIds.size() == data.checkpointTitles.size() &&
+        data.checkpointIds.size() == data.checkpointDoneFlags.size() &&
+        (data.checkpointDoneFlags.size() == 0 || data.checkpointDoneFlags[0] is bool) &&
+        (!('acceptedByUids' in data) || isStringListBounded(data.acceptedByUids, 50)) &&
+        (!('acceptedAtByUid' in data) || (data.acceptedAtByUid is map && data.acceptedAtByUid.size() <= 50)) &&
+        (!('requiresAcceptance' in data) || data.requiresAcceptance is bool) &&
+        (!('isPriority' in data) || data.isPriority is bool) &&
+        isStringBounded(data.createdByUid, 1, 128) &&
+        isStringBounded(data.createdByName, 1, 100) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidFeedPost(data, wsId) {
+      return data.keys().hasAll(['workspaceId', 'authorUid', 'authorName', 'teamId', 'teamName', 'caption', 'fileName', 'mimeType', 'sizeBytes', 'driveFileId', 'driveWebUrl', 'storageOwnerEmail', 'allowedViewerUids', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'authorUid', 'authorName', 'teamId', 'teamName', 'caption', 'linkedTaskId', 'fileName', 'mimeType', 'sizeBytes', 'driveFileId', 'driveWebUrl', 'storageOwnerEmail', 'allowedViewerUids', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        isStringBounded(data.authorUid, 1, 128) &&
+        isStringBounded(data.authorName, 1, 100) &&
+        isStringBounded(data.teamId, 1, 60) &&
+        isStringBounded(data.teamName, 1, 80) &&
+        isStringBounded(data.caption, 1, 1000) &&
+        (!('linkedTaskId' in data) || data.linkedTaskId == null || isStringBounded(data.linkedTaskId, 0, 128)) &&
+        isStringBounded(data.fileName, 1, 200) &&
+        isStringBounded(data.mimeType, 1, 120) &&
+        data.sizeBytes is int && data.sizeBytes >= 0 &&
+        isStringBounded(data.driveFileId, 1, 200) &&
+        isStringBounded(data.driveWebUrl, 1, 500) &&
+        isStringBounded(data.storageOwnerEmail, 3, 120) &&
+        isStringListBounded(data.allowedViewerUids, 200) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidFeedAttachment(data, wsId, postId) {
+      return data.keys().hasAll(['workspaceId', 'postId', 'authorUid', 'fileName', 'mimeType', 'sizeBytes', 'dataBase64', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'postId', 'authorUid', 'fileName', 'mimeType', 'sizeBytes', 'dataBase64', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        data.postId == postId &&
+        isStringBounded(data.authorUid, 1, 128) &&
+        isStringBounded(data.fileName, 1, 200) &&
+        isStringBounded(data.mimeType, 1, 120) &&
+        data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 700000 &&
+        isStringBounded(data.dataBase64, 1, 950000) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMeeting(data, wsId) {
+      return data.keys().hasOnly(['workspaceId', 'subject', 'description', 'platform', 'meetingLink', 'scheduledAtEpochMs', 'organizerUid', 'organizerName', 'scope', 'targetTeamId', 'targetTeamName', 'targetTeamIds', 'targetTeamNames', 'invitedMemberUids', 'invitedMemberNames', 'allowedViewerUids', 'status', 'momSummary', 'momFileName', 'momMimeType', 'momSizeBytes', 'hasMomAttachment', 'momSubmittedByUid', 'momSubmittedByName', 'momSubmittedAt', 'isDeleted', 'deletedByUid', 'deletedByName', 'deletedAt', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 140 &&
+        data.description is string && data.description.size() <= 1000 &&
+        data.platform in ['google_meet', 'zoom', 'other'] &&
+        data.meetingLink is string && data.meetingLink.size() >= 1 && data.meetingLink.size() <= 500 &&
+        data.scheduledAtEpochMs is int && data.scheduledAtEpochMs >= 0 &&
+        data.organizerUid is string && data.organizerUid.size() >= 1 && data.organizerUid.size() <= 128 &&
+        data.organizerName is string && data.organizerName.size() >= 1 && data.organizerName.size() <= 100 &&
+        ((data.scope == 'all_teams' && data.targetTeamId == 'all') ||
+          (data.scope == 'specific_team' && data.targetTeamId is string && data.targetTeamId.size() >= 1 && data.targetTeamId.size() <= 60 && data.targetTeamId != 'all') ||
+          (data.scope == 'multi_team' && data.targetTeamId == 'multi' && ('targetTeamIds' in data) && data.targetTeamIds is list && data.targetTeamIds.size() >= 1 && data.targetTeamIds.size() <= 30) ||
+          (data.scope == 'individual' && data.targetTeamId == 'individual' && ('invitedMemberUids' in data) && data.invitedMemberUids is list && data.invitedMemberUids.size() >= 1 && data.invitedMemberUids.size() <= 100)) &&
+        data.targetTeamName is string && data.targetTeamName.size() >= 1 && data.targetTeamName.size() <= 160 &&
+        (!('targetTeamIds' in data) || (data.targetTeamIds is list && data.targetTeamIds.size() <= 30)) &&
+        (!('targetTeamNames' in data) || (data.targetTeamNames is list && data.targetTeamNames.size() <= 30)) &&
+        (!('invitedMemberUids' in data) || (data.invitedMemberUids is list && data.invitedMemberUids.size() <= 100)) &&
+        (!('invitedMemberNames' in data) || (data.invitedMemberNames is list && data.invitedMemberNames.size() <= 100)) &&
+        data.allowedViewerUids is list && data.allowedViewerUids.size() <= 200 &&
+        (!('status' in data) || data.status in ['scheduled', 'completed']) &&
+        (!('momSummary' in data) || (data.momSummary is string && data.momSummary.size() <= 4000)) &&
+        (!('momFileName' in data) || (data.momFileName is string && data.momFileName.size() <= 200)) &&
+        (!('momMimeType' in data) || (data.momMimeType is string && data.momMimeType.size() <= 120)) &&
+        (!('momSizeBytes' in data) || (data.momSizeBytes is int && data.momSizeBytes >= 0 && data.momSizeBytes <= 700000)) &&
+        (!('hasMomAttachment' in data) || data.hasMomAttachment is bool) &&
+        (!('momSubmittedByUid' in data) || (data.momSubmittedByUid is string && data.momSubmittedByUid.size() <= 128)) &&
+        (!('momSubmittedByName' in data) || (data.momSubmittedByName is string && data.momSubmittedByName.size() <= 100)) &&
+        (!('momSubmittedAt' in data) || data.momSubmittedAt == null || isValidTimestamp(data.momSubmittedAt)) &&
+        (!('isDeleted' in data) || data.isDeleted is bool) &&
+        (!('deletedByUid' in data) || (data.deletedByUid is string && data.deletedByUid.size() <= 128)) &&
+        (!('deletedByName' in data) || (data.deletedByName is string && data.deletedByName.size() <= 100)) &&
+        (!('deletedAt' in data) || data.deletedAt == null || isValidTimestamp(data.deletedAt)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMeetingRequest(data, wsId) {
+      return data.keys().hasAll(['workspaceId', 'requestedByUid', 'requestedByName', 'teamId', 'teamName', 'subject', 'description', 'platform', 'meetingLink', 'scheduledAtEpochMs', 'status', 'reviewedByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'requestedByUid', 'requestedByName', 'teamId', 'teamName', 'subject', 'description', 'platform', 'meetingLink', 'scheduledAtEpochMs', 'status', 'reviewedByUid', 'reviewedByName', 'reviewedAt', 'invitedMemberUids', 'invitedMemberNames', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        isStringBounded(data.requestedByUid, 1, 128) &&
+        isStringBounded(data.requestedByName, 1, 100) &&
+        isStringBounded(data.teamId, 1, 60) &&
+        isStringBounded(data.teamName, 1, 80) &&
+        isStringBounded(data.subject, 1, 140) &&
+        isStringBounded(data.description, 0, 1000) &&
+        data.platform in ['google_meet', 'zoom', 'other'] &&
+        isStringBounded(data.meetingLink, 1, 500) &&
+        data.scheduledAtEpochMs is int && data.scheduledAtEpochMs >= 0 &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        isStringBounded(data.reviewedByUid, 0, 128) &&
+        (!('reviewedByName' in data) || isStringBounded(data.reviewedByName, 0, 100)) &&
+        (!('reviewedAt' in data) || data.reviewedAt == null || isValidTimestamp(data.reviewedAt)) &&
+        (!('invitedMemberUids' in data) || isStringListBounded(data.invitedMemberUids, 100)) &&
+        (!('invitedMemberNames' in data) || isStringListBounded(data.invitedMemberNames, 100)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidNotification(data, wsId) {
+      return data.keys().hasAll(['workspaceId', 'recipientUid', 'senderUid', 'teamId', 'type', 'title', 'body', 'referenceId', 'isRead', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'recipientUid', 'senderUid', 'teamId', 'type', 'title', 'body', 'referenceId', 'isRead', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        isStringBounded(data.recipientUid, 1, 128) &&
+        isStringBounded(data.senderUid, 1, 128) &&
+        isStringBounded(data.teamId, 1, 60) &&
+        data.type in ['task', 'meeting', 'meeting_request', 'announcement', 'member_request', 'leave_request', 'security', 'system'] &&
+        isStringBounded(data.title, 1, 140) &&
+        isStringBounded(data.body, 1, 600) &&
+        isStringBounded(data.referenceId, 0, 128) &&
+        data.isRead is bool &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMemberJoinRequest(data, wsId) {
+      return data.keys().hasAll(['workspaceId', 'requestedByUid', 'requestedByName', 'teamId', 'teamName', 'memberIdDisplay', 'memberIdNormalized', 'assignedEmail', 'designation', 'requestedRole', 'status', 'reviewedByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'requestedByUid', 'requestedByName', 'teamId', 'teamName', 'memberIdDisplay', 'memberIdNormalized', 'assignedEmail', 'designation', 'requestedRole', 'status', 'reviewedByUid', 'reviewedByName', 'reviewedAt', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        isStringBounded(data.requestedByUid, 1, 128) &&
+        isStringBounded(data.requestedByName, 1, 100) &&
+        isStringBounded(data.teamId, 1, 60) &&
+        isStringBounded(data.teamName, 1, 80) &&
+        isValidDisplayMemberId(data.memberIdDisplay) &&
+        isValidNormalizedMemberId(data.memberIdNormalized) &&
+        isStringBounded(data.assignedEmail, 3, 120) &&
+        isStringBounded(data.designation, 1, 100) &&
+        data.requestedRole in ['member', 'leader'] &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        isStringBounded(data.reviewedByUid, 0, 128) &&
+        (!('reviewedByName' in data) || isStringBounded(data.reviewedByName, 0, 100)) &&
+        (!('reviewedAt' in data) || data.reviewedAt == null || isValidTimestamp(data.reviewedAt)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidDepartmentInfo(data, wsId, teamId) {
+      return data.keys().hasAll(['workspaceId', 'teamId', 'teamName', 'description', 'guidelines', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'teamId', 'teamName', 'description', 'guidelines', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        data.teamId == teamId &&
+        isStringBounded(data.teamName, 1, 80) &&
+        isStringBounded(data.description, 0, 1000) &&
+        isStringBounded(data.guidelines, 0, 2000) &&
+        isStringBounded(data.updatedByUid, 1, 128) &&
+        isStringBounded(data.updatedByName, 1, 100) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAttendanceRecord(data, wsId) {
+      return data.keys().hasAll(['workspaceId', 'uid', 'displayName', 'teamId', 'teamName', 'dateKey', 'status', 'note', 'markedByUid', 'markedByName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'uid', 'displayName', 'teamId', 'teamName', 'dateKey', 'status', 'note', 'markedByUid', 'markedByName', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        isStringBounded(data.uid, 1, 128) &&
+        isStringBounded(data.displayName, 1, 100) &&
+        isStringBounded(data.teamId, 1, 60) &&
+        isStringBounded(data.teamName, 1, 80) &&
+        isStringBounded(data.dateKey, 8, 20) &&
+        data.status in ['present', 'remote', 'half_day', 'leave'] &&
+        isStringBounded(data.note, 0, 300) &&
+        isStringBounded(data.markedByUid, 1, 128) &&
+        isStringBounded(data.markedByName, 1, 100) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLeaveRequest(data, wsId) {
+      return data.keys().hasAll(['workspaceId', 'uid', 'displayName', 'teamId', 'teamName', 'startDateKey', 'endDateKey', 'reason', 'status', 'reviewedByUid', 'reviewedByName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'uid', 'displayName', 'teamId', 'teamName', 'startDateKey', 'endDateKey', 'reason', 'status', 'reviewedByUid', 'reviewedByName', 'reviewedAt', 'cancelledByUid', 'cancelledByName', 'cancelledAt', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        isStringBounded(data.uid, 1, 128) &&
+        isStringBounded(data.displayName, 1, 100) &&
+        isStringBounded(data.teamId, 1, 60) &&
+        isStringBounded(data.teamName, 1, 80) &&
+        isStringBounded(data.startDateKey, 8, 20) &&
+        isStringBounded(data.endDateKey, 8, 20) &&
+        data.endDateKey >= data.startDateKey &&
+        isStringBounded(data.reason, 0, 500) &&
+        data.status in ['pending', 'approved', 'declined', 'cancelled'] &&
+        isStringBounded(data.reviewedByUid, 0, 128) &&
+        isStringBounded(data.reviewedByName, 0, 100) &&
+        (!('reviewedAt' in data) || data.reviewedAt == null || isValidTimestamp(data.reviewedAt)) &&
+        (!('cancelledByUid' in data) || isStringBounded(data.cancelledByUid, 0, 128)) &&
+        (!('cancelledByName' in data) || isStringBounded(data.cancelledByName, 0, 100)) &&
+        (!('cancelledAt' in data) || data.cancelledAt == null || isValidTimestamp(data.cancelledAt)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAnnouncement(data, wsId) {
+      return data.keys().hasAll(['workspaceId', 'title', 'body', 'scope', 'targetTeamId', 'targetTeamName', 'authorUid', 'authorName', 'authorRole', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'title', 'body', 'scope', 'targetTeamId', 'targetTeamName', 'authorUid', 'authorName', 'authorRole', 'fileName', 'mimeType', 'sizeBytes', 'hasInlineAttachment', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        isStringBounded(data.title, 1, 140) &&
+        isStringBounded(data.body, 1, 2000) &&
+        ((data.scope == 'all_teams' && data.targetTeamId == 'all') ||
+          (data.scope == 'specific_team' && isStringBounded(data.targetTeamId, 1, 60) && data.targetTeamId != 'all')) &&
+        isStringBounded(data.targetTeamName, 1, 80) &&
+        isStringBounded(data.authorUid, 1, 128) &&
+        isStringBounded(data.authorName, 1, 100) &&
+        isValidRole(data.authorRole) &&
+        (!('fileName' in data) || isStringBounded(data.fileName, 0, 200)) &&
+        (!('mimeType' in data) || isStringBounded(data.mimeType, 0, 120)) &&
+        (!('sizeBytes' in data) || (data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 700000)) &&
+        (!('hasInlineAttachment' in data) || data.hasInlineAttachment is bool) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidOtpChallenge(data) {
+      return data.keys().hasAll(['ownerUid', 'targetEmail', 'workspaceId', 'purpose', 'otpHash', 'otpSalt', 'attempts', 'verified', 'expiresAtEpochMs', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'targetEmail', 'workspaceId', 'purpose', 'otpHash', 'otpSalt', 'attempts', 'verified', 'expiresAtEpochMs', 'createdAt', 'updatedAt']) &&
+        data.ownerUid == request.auth.uid &&
+        isStringBounded(data.targetEmail, 3, 120) &&
+        isValidWorkspaceId(data.workspaceId) &&
+        data.purpose in ['login', 'register', 'reset_passcode'] &&
+        isStringBounded(data.otpHash, 16, 256) &&
+        isStringBounded(data.otpSalt, 8, 128) &&
+        data.attempts is int && data.attempts >= 0 && data.attempts <= 10 &&
+        data.verified is bool &&
+        data.expiresAtEpochMs is int && data.expiresAtEpochMs > 0 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidEmailOutbox(data) {
+      return data.keys().hasAll(['senderUid', 'workspaceId', 'recipientEmails', 'subject', 'body', 'category', 'deliveryStatus', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['senderUid', 'workspaceId', 'recipientEmails', 'subject', 'body', 'category', 'deliveryStatus', 'errorDetail', 'createdAt', 'updatedAt']) &&
+        data.senderUid == request.auth.uid &&
+        isValidWorkspaceId(data.workspaceId) &&
+        isStringListBounded(data.recipientEmails, 25) &&
+        isStringBounded(data.subject, 1, 200) &&
+        isStringBounded(data.body, 1, 5000) &&
+        data.category in ['invite', 'welcome', 'task', 'meeting', 'otp', 'password_reset'] &&
+        data.deliveryStatus in ['sent', 'preview_only', 'failed'] &&
+        (!('errorDetail' in data) || data.errorDetail == null || isStringBounded(data.errorDetail, 0, 500)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Global System Config (/systemConfig/global)
+    //    Locked strictly to tanujkumar2405@gmail.com
+    // -------------------------------------------------------------------------
+    match /systemConfig/{configId} {
+      allow get: if isSignedIn() && configId == 'global';
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        configId == 'global' &&
+        isDesignatedOwnerEmail() &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().ownerEmail.lower() == 'tanujkumar2405@gmail.com' &&
+        isValidSystemConfig(incoming());
+
+      allow update: if isSignedIn() &&
+        configId == 'global' &&
+        isValidSystemConfig(incoming()) &&
+        incoming().createdAt == existing().createdAt && (
+          (isDesignatedOwnerEmail() &&
+            incoming().ownerUid == request.auth.uid &&
+            incoming().ownerEmail.lower() == 'tanujkumar2405@gmail.com') ||
+          (incoming().ownerUid == existing().ownerUid &&
+            incoming().ownerEmail == existing().ownerEmail && (
+              isGlobalOwner() ||
+              (isTechTeamHead() &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'otaManifestUrl', 'latestVersionName', 'latestVersionCode', 'minSupportedVersionCode', 'mandatoryUpdate', 'releaseNotes', 'apkDownloadUrl', 'apkSha256', 'updatedAt']))
+            ))
+        );
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Global User Accounts (/users/{userId})
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isGlobalOwner());
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserAccount(incoming(), userId) && (
+          incoming().isGlobalOwner == false ||
+          isDesignatedOwnerEmail()
+        );
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserAccount(incoming(), userId) &&
+        (!('uid' in existing()) || incoming().uid == existing().uid) &&
+        (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) && (
+          (request.auth.uid == userId && (
+            (isDesignatedOwnerEmail() && incoming().isGlobalOwner == true) ||
+            ((!('isGlobalOwner' in existing()) ? incoming().isGlobalOwner == false : incoming().isGlobalOwner == existing().isGlobalOwner) &&
+              (!('email' in existing()) || !(existing().email is string) || existing().email.size() < 3 || incoming().email == existing().email) &&
+              incoming().diff(existing()).addedKeys().hasOnly(['uid', 'email', 'displayName', 'photoBase64', 'isGlobalOwner', 'passcodeHash', 'passcodeSalt', 'passcodeVersion', 'activeWorkspaceId', 'createdAt', 'updatedAt']) &&
+              incoming().diff(existing()).changedKeys().hasOnly(['email', 'displayName', 'photoBase64', 'passcodeHash', 'passcodeSalt', 'passcodeVersion', 'activeWorkspaceId', 'updatedAt']))
+          )) ||
+          (isGlobalOwner() && (!('isGlobalOwner' in existing()) || incoming().isGlobalOwner == existing().isGlobalOwner || request.auth.uid == userId))
+        );
+
+      allow delete: if isGlobalOwner() && isValidId(userId);
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Single Workspace (/workspaces/aerm_main)
+    // -------------------------------------------------------------------------
+    match /workspaces/{workspaceId} {
+      allow get: if isSignedIn() && isValidWorkspaceId(workspaceId) && (isGlobalOwner() || isWorkspaceMember(workspaceId));
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        isValidWorkspaceId(workspaceId) &&
+        isGlobalOwner() &&
+        isValidWorkspaceMeta(incoming(), workspaceId);
+
+      allow update: if isSignedIn() &&
+        isValidWorkspaceId(workspaceId) &&
+        isWorkspaceAdminOrOwner(workspaceId) &&
+        isValidWorkspaceMeta(incoming(), workspaceId) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().workspaceId == existing().workspaceId;
+
+      allow delete: if false;
+
+      // 3a. Workspace-Scoped Flexible Alphanumeric ID Slots
+      match /memberSlots/{slotId} {
+        allow get: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidNormalizedMemberId(slotId) &&
+          (resource == null ||
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceCore(workspaceId) ||
+            existing().claimedByUid == '' ||
+            existing().claimedByUid == request.auth.uid ||
+            (('email' in request.auth.token) && request.auth.token.email is string &&
+              ('assignedEmail' in existing()) && existing().assignedEmail is string &&
+              existing().assignedEmail.lower() == request.auth.token.email.lower()));
+
+        allow list: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          (isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceCore(workspaceId) ||
+            resource.data.claimedByUid == request.auth.uid ||
+            (('email' in request.auth.token) && request.auth.token.email is string &&
+              resource.data.assignedEmail == request.auth.token.email.lower()));
+
+        allow create: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidNormalizedMemberId(slotId) &&
+          isValidMemberSlot(incoming(), workspaceId, slotId) && (
+            (isWorkspaceAdminOrOwner(workspaceId) && (incoming().role != 'owner' || isGlobalOwner())) ||
+            (isWorkspaceCore(workspaceId) && incoming().role in ['member', 'leader', 'team_head'] && !incoming().isTechMember)
+          );
+
+        allow update: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidNormalizedMemberId(slotId) && (
+            ((!('claimedByUid' in existing()) || existing().claimedByUid == '' || existing().claimedByUid == request.auth.uid) &&
+              incoming().claimedByUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['claimedByUid', 'updatedAt']) &&
+              isValidTimestamp(incoming().updatedAt)) ||
+            (isValidMemberSlot(incoming(), workspaceId, slotId) &&
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+              (!('memberIdNormalized' in existing()) || incoming().memberIdNormalized == existing().memberIdNormalized) && (
+                isWorkspaceAdminOrOwner(workspaceId) ||
+                (isWorkspaceCore(workspaceId) &&
+                  (!('claimedByUid' in existing()) || existing().claimedByUid == '') &&
+                  existing().createdByUid == request.auth.uid &&
+                  incoming().claimedByUid == '' &&
+                  incoming().role in ['member', 'leader', 'team_head'] &&
+                  !incoming().isTechMember)
+              ))
+          );
+
+        allow delete: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidNormalizedMemberId(slotId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            (isWorkspaceCore(workspaceId) && existing().createdByUid == request.auth.uid && existing().claimedByUid == '')
+          );
+      }
+
+      // 3b. Memberships & Private PII Subcollection
+      match /memberships/{memberUid} {
+        allow get: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(memberUid) &&
+          (request.auth.uid == memberUid || isWorkspaceMember(workspaceId) || isGlobalOwner());
+
+        allow list: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          (isWorkspaceMember(workspaceId) || isGlobalOwner());
+
+        allow create: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(memberUid) &&
+          isValidWorkspaceMembership(incoming(), workspaceId, memberUid) && (
+            (request.auth.uid == memberUid &&
+              incoming().role != 'owner' &&
+              matchesMemberSlot(workspaceId, incoming())) ||
+            (isWorkspaceAdminOrOwner(workspaceId) && (incoming().role != 'owner' || isGlobalOwner()))
+          );
+
+        allow update: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(memberUid) &&
+          isValidWorkspaceMembership(incoming(), workspaceId, memberUid) &&
+          (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+          (!('uid' in existing()) || incoming().uid == existing().uid) &&
+          (!('workspaceId' in existing()) || incoming().workspaceId == existing().workspaceId) && (
+            (request.auth.uid == memberUid && (
+              isSelfProfileUpdate(incoming(), existing()) ||
+              (incoming().role != 'owner' && matchesMemberSlot(workspaceId, incoming()))
+            )) ||
+            (isWorkspaceAdminOrOwner(workspaceId) && (
+              isGlobalOwner() ||
+              (existing().role == 'owner' && incoming().role == 'owner') ||
+              (existing().role != 'owner' && incoming().role != 'owner' && (request.auth.uid != memberUid || incoming().role == existing().role))
+            ))
+          );
+
+        allow delete: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(memberUid) &&
+          isWorkspaceAdminOrOwner(workspaceId) &&
+          existing().role != 'owner';
+
+        match /private/{docId} {
+          allow get: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(memberUid) &&
+            docId == 'pii' &&
+            (request.auth.uid == memberUid || isWorkspaceAdminOrOwner(workspaceId));
+
+          allow list: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            request.auth.uid == memberUid;
+
+          allow create: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(memberUid) &&
+            docId == 'pii' &&
+            (request.auth.uid == memberUid || isWorkspaceAdminOrOwner(workspaceId)) &&
+            isValidMemberPrivatePii(incoming(), workspaceId, memberUid);
+
+          allow update: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(memberUid) &&
+            docId == 'pii' &&
+            (request.auth.uid == memberUid || isWorkspaceAdminOrOwner(workspaceId)) &&
+            isValidMemberPrivatePii(incoming(), workspaceId, memberUid) &&
+            (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+            (isWorkspaceAdminOrOwner(workspaceId) || !('designation' in existing()) || incoming().designation == existing().designation);
+
+          allow delete: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(memberUid) &&
+            docId == 'pii' &&
+            isWorkspaceAdminOrOwner(workspaceId);
+        }
+      }
+
+      // 3c. Team-Isolated Tasks (Only Admin/Owner has cross-team access; Multi-team supported)
+      match /tasks/{taskId} {
+        allow get: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(taskId) &&
+          (isWorkspaceAdminOrOwner(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && inMemberTeam(workspaceId, existing().teamId)));
+
+        allow list: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          (isWorkspaceAdminOrOwner(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && inMemberTeam(workspaceId, resource.data.teamId)));
+
+        allow create: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(taskId) &&
+          isValidTask(incoming(), workspaceId) &&
+          incoming().createdByUid == request.auth.uid &&
+          (!('isPriority' in incoming()) || incoming().isPriority == false || isWorkspaceAdminOrOwner(workspaceId)) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            (isWorkspaceMember(workspaceId) &&
+              inMemberTeam(workspaceId, incoming().teamId) &&
+              memberRoleForTeam(workspaceId, incoming().teamId) in ['core', 'team_head', 'leader'])
+          );
+
+        allow update: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(taskId) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().createdByUid == existing().createdByUid &&
+          incoming().workspaceId == existing().workspaceId && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            ((!('isPriority' in incoming()) && !('isPriority' in existing())) ||
+              (('isPriority' in incoming()) && ('isPriority' in existing()) && incoming().isPriority == existing().isPriority) ||
+              (!('isPriority' in existing()) && incoming().isPriority == false)) &&
+            (isWorkspaceMember(workspaceId) &&
+              inMemberTeam(workspaceId, existing().teamId) && (
+                (incoming().teamId == existing().teamId &&
+                  memberRoleForTeam(workspaceId, existing().teamId) in ['core', 'team_head', 'leader']) ||
+                ((incoming().diff(existing()).affectedKeys().hasOnly(['checkpointDoneFlags', 'status', 'updatedAt']) ||
+                  (incoming().diff(existing()).affectedKeys().hasOnly(['acceptedByUids', 'acceptedAtByUid', 'status', 'updatedAt']) &&
+                    ('acceptedByUids' in incoming()) &&
+                    (request.auth.uid in incoming().acceptedByUids) &&
+                    incoming().status != 'completed')) &&
+                  existing().status != 'completed' &&
+                  (existing().assigneeUids.size() == 0 || request.auth.uid in existing().assigneeUids) &&
+                  memberRoleForTeam(workspaceId, existing().teamId) == 'member')
+              ))
+          ) &&
+          isValidTask(incoming(), workspaceId);
+
+        allow delete: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(taskId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            (isWorkspaceMember(workspaceId) &&
+              inMemberTeam(workspaceId, existing().teamId) &&
+              memberRoleForTeam(workspaceId, existing().teamId) in ['core', 'team_head', 'leader'])
+          );
+      }
+
+      // 3d. Live Stream Feed Posts & In-App Attachments
+      match /feedPosts/{postId} {
+        allow get: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(postId) &&
+          (isWorkspaceMember(workspaceId) || isGlobalOwner());
+
+        allow list: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          (isWorkspaceMember(workspaceId) || isGlobalOwner());
+
+        allow create: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(postId) &&
+          (isWorkspaceMember(workspaceId) || isGlobalOwner()) &&
+          incoming().authorUid == request.auth.uid &&
+          isValidFeedPost(incoming(), workspaceId);
+
+        allow update: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(postId) &&
+          isValidFeedPost(incoming(), workspaceId) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().authorUid == existing().authorUid && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            (existing().authorUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'linkedTaskId', 'allowedViewerUids', 'updatedAt']))
+          );
+
+        allow delete: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(postId) &&
+          (isWorkspaceAdminOrOwner(workspaceId) || existing().authorUid == request.auth.uid);
+
+        match /attachment/{docId} {
+          allow get: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(postId) &&
+            docId == 'file' &&
+            (isWorkspaceMember(workspaceId) || isGlobalOwner());
+
+          allow list: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(postId) &&
+            (isWorkspaceMember(workspaceId) || isGlobalOwner());
+
+          allow create: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(postId) &&
+            docId == 'file' &&
+            (isWorkspaceMember(workspaceId) || isGlobalOwner()) &&
+            incoming().authorUid == request.auth.uid &&
+            isValidFeedAttachment(incoming(), workspaceId, postId);
+
+          allow update: if false;
+
+          allow delete: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(postId) &&
+            docId == 'file' &&
+            (isWorkspaceAdminOrOwner(workspaceId) || existing().authorUid == request.auth.uid);
+        }
+      }
+
+      // 3e. Meetings (Admin/Owner: all_teams, multi_team, specific_team, individual; Head/Core: own team or individual)
+      match /meetings/{meetingId} {
+        allow get: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(meetingId) &&
+          (isWorkspaceAdminOrOwner(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && (
+              existing().targetTeamId == 'all' ||
+              inMemberTeam(workspaceId, existing().targetTeamId) ||
+              request.auth.uid in existing().allowedViewerUids
+            )));
+
+        allow list: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          (isWorkspaceAdminOrOwner(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && (
+              resource.data.targetTeamId == 'all' ||
+              inMemberTeam(workspaceId, resource.data.targetTeamId) ||
+              request.auth.uid in resource.data.allowedViewerUids
+            )));
+
+        allow create: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(meetingId) &&
+          isValidMeeting(incoming(), workspaceId) && (
+            (isWorkspaceAdminOrOwner(workspaceId) && incoming().organizerUid == request.auth.uid) ||
+            (incoming().scope == 'specific_team' &&
+              isWorkspaceMember(workspaceId) &&
+              inMemberTeam(workspaceId, incoming().targetTeamId) &&
+              memberRoleForTeam(workspaceId, incoming().targetTeamId) in ['core', 'team_head', 'leader']) ||
+            (incoming().scope == 'individual' &&
+              incoming().organizerUid == request.auth.uid &&
+              isWorkspaceMember(workspaceId) &&
+              (isWorkspaceCore(workspaceId) || memberRole(workspaceId) in ['team_head', 'leader']))
+          );
+
+        allow update: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(meetingId) &&
+          request.resource.data.createdAt == resource.data.createdAt &&
+          request.resource.data.organizerUid == resource.data.organizerUid && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            (resource.data.organizerUid == request.auth.uid &&
+              isWorkspaceMember(workspaceId) && (
+                (request.resource.data.scope == 'specific_team' &&
+                  inMemberTeam(workspaceId, request.resource.data.targetTeamId) &&
+                  memberRoleForTeam(workspaceId, request.resource.data.targetTeamId) in ['core', 'team_head', 'leader']) ||
+                (request.resource.data.scope == 'individual' &&
+                  memberRole(workspaceId) in ['core', 'team_head', 'leader'])
+              ))
+          ) &&
+          isValidMeeting(request.resource.data, workspaceId);
+
+        allow delete: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(meetingId) &&
+          (isWorkspaceAdminOrOwner(workspaceId) || existing().organizerUid == request.auth.uid);
+
+        match /mom/{docId} {
+          allow get: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(meetingId) &&
+            docId == 'file' && (
+              isWorkspaceAdminOrOwner(workspaceId) ||
+              (isWorkspaceMember(workspaceId) &&
+                exists(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)) && (
+                  get(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)).data.targetTeamId == 'all' ||
+                  inMemberTeam(workspaceId, get(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)).data.targetTeamId) ||
+                  request.auth.uid in get(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)).data.allowedViewerUids
+                ))
+            );
+
+          allow list: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(meetingId) &&
+            isWorkspaceAdminOrOwner(workspaceId);
+
+          allow create, update: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(meetingId) &&
+            docId == 'file' &&
+            incoming().authorUid == request.auth.uid &&
+            isValidFeedAttachment(incoming(), workspaceId, meetingId) &&
+            exists(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)) && (
+              isWorkspaceAdminOrOwner(workspaceId) ||
+              get(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)).data.organizerUid == request.auth.uid
+            );
+
+          allow delete: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(meetingId) &&
+            docId == 'file' && (
+              isWorkspaceAdminOrOwner(workspaceId) ||
+              existing().authorUid == request.auth.uid
+            );
+        }
+      }
+
+      // 3e-2. Meeting Requests (Team Leaders request meetings -> Team Head or Admin approves)
+      match /meetingRequests/{requestId} {
+        allow get: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(requestId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && (
+              existing().requestedByUid == request.auth.uid ||
+              isWorkspaceTeamHead(workspaceId, existing().teamId)
+            ))
+          );
+
+        allow list: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && inMemberTeam(workspaceId, resource.data.teamId) && memberRoleForTeam(workspaceId, resource.data.teamId) == 'team_head') ||
+            (isWorkspaceMember(workspaceId) && resource.data.requestedByUid == request.auth.uid)
+          );
+
+        allow create: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(requestId) &&
+          isValidMeetingRequest(incoming(), workspaceId) &&
+          incoming().requestedByUid == request.auth.uid &&
+          incoming().status == 'pending' && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            (isWorkspaceMember(workspaceId) &&
+              inMemberTeam(workspaceId, incoming().teamId) &&
+              memberRoleForTeam(workspaceId, incoming().teamId) in ['leader', 'team_head', 'core'])
+          );
+
+        allow update: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(requestId) &&
+          isValidMeetingRequest(incoming(), workspaceId) &&
+          incoming().createdAt == existing().createdAt && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceTeamHead(workspaceId, existing().teamId)
+          );
+
+        allow delete: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(requestId) &&
+          (isWorkspaceAdminOrOwner(workspaceId) ||
+            existing().requestedByUid == request.auth.uid ||
+            isWorkspaceTeamHead(workspaceId, existing().teamId));
+      }
+
+      // 3f. Targeted In-App Notifications
+      match /notifications/{notificationId} {
+        allow get: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(notificationId) &&
+          (existing().recipientUid == request.auth.uid || isWorkspaceAdminOrOwner(workspaceId));
+
+        allow list: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          resource.data.recipientUid == request.auth.uid;
+
+        allow create: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(notificationId) &&
+          isValidNotification(incoming(), workspaceId) &&
+          incoming().senderUid == request.auth.uid && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceCore(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && inMemberTeam(workspaceId, incoming().teamId) && memberRoleForTeam(workspaceId, incoming().teamId) in ['team_head', 'leader']) ||
+            (isWorkspaceMember(workspaceId) && incoming().type == 'meeting' && memberRole(workspaceId) in ['team_head', 'leader']) ||
+            (isWorkspaceMember(workspaceId) && incoming().type == 'task' && inMemberTeam(workspaceId, incoming().teamId)) ||
+            (isWorkspaceMember(workspaceId) &&
+              incoming().type == 'leave_request' &&
+              isUidWorkspaceAdminOrOwner(workspaceId, incoming().recipientUid)) ||
+            incoming().recipientUid == request.auth.uid
+          );
+
+        allow update: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(notificationId) &&
+          isValidNotification(incoming(), workspaceId) &&
+          incoming().createdAt == existing().createdAt &&
+          existing().recipientUid == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt']);
+
+        allow delete: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(notificationId) &&
+          (existing().recipientUid == request.auth.uid || isWorkspaceAdminOrOwner(workspaceId));
+      }
+
+      // 3g. Department Settings & Guidelines (Admin = all, Head = own dept.)
+      match /departments/{teamId} {
+        allow get: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(teamId) &&
+          (isWorkspaceMember(workspaceId) || isGlobalOwner());
+
+        allow list: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          (isWorkspaceMember(workspaceId) || isGlobalOwner());
+
+        allow create, update: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(teamId) &&
+          isValidDepartmentInfo(incoming(), workspaceId, teamId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceTeamHead(workspaceId, teamId)
+          );
+
+        allow delete: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(teamId) &&
+          isWorkspaceAdminOrOwner(workspaceId);
+      }
+
+      // 3h. Member Addition Requests (Head submits request for own dept., Admin approves/rejects)
+      match /memberRequests/{requestId} {
+        allow get: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(requestId) &&
+          (isWorkspaceAdminOrOwner(workspaceId) || (isWorkspaceMember(workspaceId) && existing().requestedByUid == request.auth.uid));
+
+        allow list: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          (isWorkspaceAdminOrOwner(workspaceId) || (isWorkspaceMember(workspaceId) && resource.data.requestedByUid == request.auth.uid));
+
+        allow create: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(requestId) &&
+          isValidMemberJoinRequest(incoming(), workspaceId) &&
+          incoming().requestedByUid == request.auth.uid &&
+          incoming().status == 'pending' && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceTeamHead(workspaceId, incoming().teamId)
+          );
+
+        allow update: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(requestId) &&
+          isWorkspaceAdminOrOwner(workspaceId) &&
+          isValidMemberJoinRequest(incoming(), workspaceId) &&
+          incoming().createdAt == existing().createdAt;
+
+        allow delete: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(requestId) &&
+          (isWorkspaceAdminOrOwner(workspaceId) || existing().requestedByUid == request.auth.uid);
+      }
+
+      // 3i. Attendance (Admin & Core = All, Head & Leader = Own team/dept, Member = Own only)
+      match /attendance/{attendanceId} {
+        allow get: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(attendanceId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceCore(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && (
+              resource == null ||
+              (inMemberTeam(workspaceId, existing().teamId) && memberRoleForTeam(workspaceId, existing().teamId) in ['team_head', 'leader']) ||
+              existing().uid == request.auth.uid
+            ))
+          );
+
+        allow list: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceCore(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && inMemberTeam(workspaceId, resource.data.teamId) && memberRoleForTeam(workspaceId, resource.data.teamId) in ['team_head', 'leader']) ||
+            (isWorkspaceMember(workspaceId) && resource.data.uid == request.auth.uid)
+          );
+
+        allow create, update: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(attendanceId) &&
+          isValidAttendanceRecord(incoming(), workspaceId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceCore(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && inMemberTeam(workspaceId, incoming().teamId) && memberRoleForTeam(workspaceId, incoming().teamId) in ['team_head', 'leader']) ||
+            (isWorkspaceMember(workspaceId) && incoming().uid == request.auth.uid && incoming().markedByUid == request.auth.uid && (incoming().teamId == 'executive' || inMemberTeam(workspaceId, incoming().teamId)))
+          );
+
+        allow delete: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(attendanceId) &&
+          isWorkspaceAdminOrOwner(workspaceId);
+      }
+
+      // 3i-2. Leave Requests (All members apply for leave; Admin/Owner approve or decline; Approved leaves visible workspace-wide for "On Leave" badge)
+      match /leaveRequests/{requestId} {
+        allow get: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(requestId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && (
+              resource == null ||
+              existing().uid == request.auth.uid ||
+              existing().status == 'approved'
+            ))
+          );
+
+        allow list: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && (
+              resource.data.uid == request.auth.uid ||
+              resource.data.status == 'approved'
+            ))
+          );
+
+        allow create: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(requestId) &&
+          (isWorkspaceMember(workspaceId) || isGlobalOwner()) &&
+          isValidLeaveRequest(incoming(), workspaceId) &&
+          incoming().uid == request.auth.uid &&
+          incoming().status == 'pending' &&
+          incoming().reviewedByUid == '';
+
+        allow update: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(requestId) &&
+          isWorkspaceAdminOrOwner(workspaceId) &&
+          isValidLeaveRequest(incoming(), workspaceId) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().uid == existing().uid &&
+          incoming().workspaceId == existing().workspaceId;
+
+        allow delete: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(requestId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            (existing().uid == request.auth.uid && existing().status == 'pending')
+          );
+      }
+
+      // 3j. Announcements (Admin & Core = All, Head = Own dept, Leader = No, Member = View only)
+      match /announcements/{announcementId} {
+        allow get: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(announcementId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceCore(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && (
+              resource == null ||
+              (existing().targetTeamId == 'all' && memberRole(workspaceId) in ['team_head', 'member']) ||
+              (inMemberTeam(workspaceId, existing().targetTeamId) && memberRoleForTeam(workspaceId, existing().targetTeamId) in ['team_head', 'member'])
+            ))
+          );
+
+        allow list: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceCore(workspaceId) ||
+            (isWorkspaceMember(workspaceId) && (
+              (resource.data.targetTeamId == 'all' && memberRole(workspaceId) in ['team_head', 'member']) ||
+              (inMemberTeam(workspaceId, resource.data.targetTeamId) && memberRoleForTeam(workspaceId, resource.data.targetTeamId) in ['team_head', 'member'])
+            ))
+          );
+
+        allow create: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(announcementId) &&
+          isValidAnnouncement(incoming(), workspaceId) &&
+          incoming().authorUid == request.auth.uid && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceCore(workspaceId) ||
+            (isWorkspaceTeamHead(workspaceId, incoming().targetTeamId) && incoming().scope == 'specific_team')
+          );
+
+        // Author-only edit: ONLY the user who created the announcement may edit it.
+        allow update: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(announcementId) &&
+          isValidAnnouncement(incoming(), workspaceId) &&
+          (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+          incoming().authorUid == existing().authorUid &&
+          existing().authorUid == request.auth.uid && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            isWorkspaceCore(workspaceId) ||
+            isWorkspaceTeamHead(workspaceId, existing().targetTeamId)
+          );
+
+        allow delete: if isSignedIn() &&
+          isValidWorkspaceId(workspaceId) &&
+          isValidId(announcementId) && (
+            isWorkspaceAdminOrOwner(workspaceId) ||
+            (existing().authorUid == request.auth.uid && (isWorkspaceCore(workspaceId) || isWorkspaceTeamHead(workspaceId, existing().targetTeamId)))
+          );
+
+        match /attachment/{docId} {
+          allow get: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(announcementId) &&
+            docId == 'file' && (
+              isWorkspaceAdminOrOwner(workspaceId) ||
+              isWorkspaceCore(workspaceId) ||
+              (isWorkspaceMember(workspaceId) &&
+                exists(/databases/$(database)/documents/workspaces/$(workspaceId)/announcements/$(announcementId)) && (
+                  (get(/databases/$(database)/documents/workspaces/$(workspaceId)/announcements/$(announcementId)).data.targetTeamId == 'all' &&
+                    memberRole(workspaceId) in ['team_head', 'member']) ||
+                  (inMemberTeam(workspaceId, get(/databases/$(database)/documents/workspaces/$(workspaceId)/announcements/$(announcementId)).data.targetTeamId) &&
+                    memberRoleForTeam(workspaceId, get(/databases/$(database)/documents/workspaces/$(workspaceId)/announcements/$(announcementId)).data.targetTeamId) in ['team_head', 'member'])
+                ))
+            );
+
+          allow list: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(announcementId) &&
+            (isWorkspaceAdminOrOwner(workspaceId) || isWorkspaceCore(workspaceId));
+
+          allow create: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(announcementId) &&
+            docId == 'file' &&
+            (isWorkspaceMember(workspaceId) || isGlobalOwner()) &&
+            incoming().authorUid == request.auth.uid &&
+            isValidFeedAttachment(incoming(), workspaceId, announcementId);
+
+          allow update: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(announcementId) &&
+            docId == 'file' &&
+            existing().authorUid == request.auth.uid &&
+            incoming().authorUid == existing().authorUid &&
+            isValidFeedAttachment(incoming(), workspaceId, announcementId);
+
+          allow delete: if isSignedIn() &&
+            isValidWorkspaceId(workspaceId) &&
+            isValidId(announcementId) &&
+            docId == 'file' &&
+            (isWorkspaceAdminOrOwner(workspaceId) || existing().authorUid == request.auth.uid);
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. OTP Challenges & Email Outbox
+    // -------------------------------------------------------------------------
+    match /otpChallenges/{challengeId} {
+      allow get: if isSignedIn() && isValidId(challengeId) && existing().ownerUid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(challengeId) && isValidOtpChallenge(incoming());
+      allow update: if isSignedIn() && isValidId(challengeId) &&
+        existing().ownerUid == request.auth.uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().ownerUid == existing().ownerUid &&
+        isValidOtpChallenge(incoming());
+      allow delete: if isSignedIn() && isValidId(challengeId) && existing().ownerUid == request.auth.uid;
+    }
+
+    match /emailOutbox/{emailId} {
+      allow get: if isSignedIn() && isValidId(emailId) && existing().senderUid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.senderUid == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(emailId) && isValidEmailOutbox(incoming());
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(emailId) && existing().senderUid == request.auth.uid;
+    }
+  }
+}

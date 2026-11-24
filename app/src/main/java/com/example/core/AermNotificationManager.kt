@@ -1,0 +1,287 @@
+package com.example.core
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.work.Constraints
+import androidx.work.Data
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import com.example.MainActivity
+import com.example.R
+import com.example.data.model.TaskStatus
+import com.example.data.model.WorkspaceMeeting
+import com.example.data.model.WorkspaceTask
+import java.util.concurrent.TimeUnit
+
+object AermNotificationManager {
+    const val CHANNEL_ALERTS = "aerm_alerts"
+    const val CHANNEL_TASK_DEADLINES = "aerm_task_deadlines"
+    const val CHANNEL_MEETING_REMINDERS = "aerm_meeting_reminders"
+
+    private const val TAG_TASK_REMINDER = "aerm_task_deadline_reminder"
+    private const val TAG_MEETING_REMINDER = "aerm_meeting_reminder"
+    private const val UNIQUE_BG_SYNC = "aerm_bg_notif_sync"
+
+    private const val HOURS_24_MS = 24L * 60L * 60L * 1000L
+    private const val HOURS_12_MS = 12L * 60L * 60L * 1000L
+    private const val MINS_30_MS = 30L * 60L * 1000L
+
+    fun ensureChannels(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
+        val channels = listOf(
+            NotificationChannel(
+                CHANNEL_ALERTS,
+                "Workspace Alerts & Assignments",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Instant alerts for tasks, announcements, approvals, and meetings."
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0L, 220L, 120L, 220L)
+                setSound(soundUri, audioAttrs)
+                lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+            },
+            NotificationChannel(
+                CHANNEL_TASK_DEADLINES,
+                "Task Deadline Reminders",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "24-hour and 12-hour deadline reminders for your assigned tasks."
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0L, 250L, 140L, 250L)
+                setSound(soundUri, audioAttrs)
+                lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+            },
+            NotificationChannel(
+                CHANNEL_MEETING_REMINDERS,
+                "Meeting Reminders",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "30-minute advance reminders before scheduled meetings."
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0L, 280L, 120L, 280L)
+                setSound(soundUri, audioAttrs)
+                lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+            }
+        )
+
+        channels.forEach { nm.createNotificationChannel(it) }
+    }
+
+    fun hasNotificationPermission(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    fun postSystemNotification(
+        context: Context,
+        channelId: String,
+        notificationKey: String,
+        title: String,
+        body: String
+    ) {
+        ensureChannels(context)
+        if (!hasNotificationPermission(context)) return
+
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            notificationKey.hashCode(),
+            launchIntent,
+            pendingFlags
+        )
+
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val notification = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title.ifBlank { "AERM Update" })
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setSound(soundUri)
+            .setVibrate(longArrayOf(0L, 220L, 120L, 220L))
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(notificationKey.hashCode(), notification)
+        }
+    }
+
+    fun syncTaskDeadlineReminders(
+        context: Context,
+        tasks: List<WorkspaceTask>,
+        currentUid: String
+    ) {
+        if (currentUid.isBlank()) return
+        val wm = WorkManager.getInstance(context)
+        val now = System.currentTimeMillis()
+        val activeAssignedIds = mutableSetOf<String>()
+
+        tasks.forEach { task ->
+            val isActiveAssigned = task.statusEnum() != TaskStatus.COMPLETED &&
+                task.deadlineEpochMs > now &&
+                task.isAssignedToUser(currentUid)
+            if (isActiveAssigned) {
+                activeAssignedIds.add(task.id)
+                val trigger24h = task.deadlineEpochMs - HOURS_24_MS
+                if (trigger24h > now) {
+                    scheduleReminderWork(
+                        workManager = wm,
+                        uniqueName = "task_24h_${task.id}",
+                        tag = TAG_TASK_REMINDER,
+                        delayMs = trigger24h - now,
+                        channelId = CHANNEL_TASK_DEADLINES,
+                        notifKey = "task_24h_${task.id}",
+                        title = "24 hours left to submit task",
+                        body = "${if (task.isPriority) "[PRIORITY] " else ""}${task.title} (${task.teamName}) is due in 24 hours."
+                    )
+                } else {
+                    wm.cancelUniqueWork("task_24h_${task.id}")
+                }
+
+                val trigger12h = task.deadlineEpochMs - HOURS_12_MS
+                if (trigger12h > now) {
+                    scheduleReminderWork(
+                        workManager = wm,
+                        uniqueName = "task_12h_${task.id}",
+                        tag = TAG_TASK_REMINDER,
+                        delayMs = trigger12h - now,
+                        channelId = CHANNEL_TASK_DEADLINES,
+                        notifKey = "task_12h_${task.id}",
+                        title = "12 hours left to submit task",
+                        body = "${if (task.isPriority) "[PRIORITY] " else ""}${task.title} (${task.teamName}) is due in 12 hours."
+                    )
+                } else {
+                    wm.cancelUniqueWork("task_12h_${task.id}")
+                }
+            } else {
+                wm.cancelUniqueWork("task_24h_${task.id}")
+                wm.cancelUniqueWork("task_12h_${task.id}")
+            }
+        }
+    }
+
+    fun syncMeetingReminders(
+        context: Context,
+        meetings: List<WorkspaceMeeting>,
+        currentUid: String
+    ) {
+        if (currentUid.isBlank()) return
+        val wm = WorkManager.getInstance(context)
+        val now = System.currentTimeMillis()
+
+        meetings.forEach { meeting ->
+            val shouldRemind = !meeting.isDeleted &&
+                !meeting.isCompleted() &&
+                meeting.scheduledAtEpochMs > now
+            val trigger30m = meeting.scheduledAtEpochMs - MINS_30_MS
+            if (shouldRemind && trigger30m > now) {
+                scheduleReminderWork(
+                    workManager = wm,
+                    uniqueName = "meeting_30m_${meeting.id}",
+                    tag = TAG_MEETING_REMINDER,
+                    delayMs = trigger30m - now,
+                    channelId = CHANNEL_MEETING_REMINDERS,
+                    notifKey = "meeting_30m_${meeting.id}",
+                    title = "Meeting in 30 minutes",
+                    body = "${meeting.subject} (${meeting.audienceSummary()}) starts in 30 minutes."
+                )
+            } else {
+                wm.cancelUniqueWork("meeting_30m_${meeting.id}")
+            }
+        }
+    }
+
+    fun ensureBackgroundNotificationSync(context: Context) {
+        ensureChannels(context)
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val request = PeriodicWorkRequestBuilder<BackgroundNotificationSyncWorker>(
+            15L, TimeUnit.MINUTES
+        )
+            .setConstraints(constraints)
+            .build()
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            UNIQUE_BG_SYNC,
+            ExistingPeriodicWorkPolicy.KEEP,
+            request
+        )
+    }
+
+    fun cancelAllBackgroundWork(context: Context) {
+        val wm = WorkManager.getInstance(context)
+        wm.cancelUniqueWork(UNIQUE_BG_SYNC)
+        wm.cancelAllWorkByTag(TAG_TASK_REMINDER)
+        wm.cancelAllWorkByTag(TAG_MEETING_REMINDER)
+    }
+
+    private fun scheduleReminderWork(
+        workManager: WorkManager,
+        uniqueName: String,
+        tag: String,
+        delayMs: Long,
+        channelId: String,
+        notifKey: String,
+        title: String,
+        body: String
+    ) {
+        val input = Data.Builder()
+            .putString(ReminderNotificationWorker.KEY_CHANNEL_ID, channelId)
+            .putString(ReminderNotificationWorker.KEY_NOTIF_KEY, notifKey)
+            .putString(ReminderNotificationWorker.KEY_TITLE, title)
+            .putString(ReminderNotificationWorker.KEY_BODY, body)
+            .build()
+
+        val request = OneTimeWorkRequestBuilder<ReminderNotificationWorker>()
+            .setInitialDelay(delayMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+            .setInputData(input)
+            .addTag(tag)
+            .build()
+
+        workManager.enqueueUniqueWork(
+            uniqueName,
+            ExistingWorkPolicy.REPLACE,
+            request
+        )
+    }
+}
