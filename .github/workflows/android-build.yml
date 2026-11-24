@@ -26,13 +26,13 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
+     
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           accept-android-sdk-licenses: true
-          packages: |
-            platforms;android-36
-            build-tools;36.0.0
+          packages: 'platforms;android-36 build-tools;36.0.0'
+
 
       - name: Generate Debug Keystore
         run: |
