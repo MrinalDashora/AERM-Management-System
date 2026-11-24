@@ -26,7 +26,6 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      
       - name: Prepare Android SDK
         shell: bash
         run: |
@@ -36,11 +35,22 @@ jobs:
             echo "sdkmanager not found"
             exit 1
           fi
-
-          "$SDKMANAGER" --licenses < <(yes)
-
+          yes | "$SDKMANAGER" --licenses
           "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
 
+      - name: Generate Debug Keystore
+        run: |
+          mkdir -p ~/.android
+          keytool -genkeypair \
+            -v \
+            -keystore ~/.android/debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
 
       - name: Build AMS APK
         run: gradle :app:assembleDebug --stacktrace
