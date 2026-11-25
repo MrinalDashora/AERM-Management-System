@@ -1,6 +1,8 @@
 package com.example.ui.admin
 
 import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -136,7 +138,12 @@ fun AdminConsoleScreen(
     val inspectedMemberPii by viewModel.inspectedMemberPii.collectAsStateWithLifecycle()
     val isLoadingInspectedPii by viewModel.isLoadingInspectedPii.collectAsStateWithLifecycle()
     val systemConfig by viewModel.systemConfig.collectAsStateWithLifecycle()
-    val backupJson by viewModel.backupJsonPreview.collectAsStateWithLifecycle()
+    val backupExportResult by viewModel.backupExportResult.collectAsStateWithLifecycle()
+    val isExportingBackup by viewModel.isExportingBackup.collectAsStateWithLifecycle()
+    val backupRestorePreview by viewModel.backupRestorePreview.collectAsStateWithLifecycle()
+    val isRestoringBackup by viewModel.isRestoringBackup.collectAsStateWithLifecycle()
+    val backupRestoreReport by viewModel.backupRestoreReport.collectAsStateWithLifecycle()
+    val backupProgressLabel by viewModel.backupProgressLabel.collectAsStateWithLifecycle()
     val effectiveRole by viewModel.effectiveRole.collectAsStateWithLifecycle()
     val departmentInfos by viewModel.departmentInfos.collectAsStateWithLifecycle()
     val memberJoinRequests by viewModel.memberJoinRequests.collectAsStateWithLifecycle()
@@ -144,6 +151,13 @@ fun AdminConsoleScreen(
     val pendingAdminFocus by viewModel.pendingAdminFocus.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val aermColors = LocalAermColors.current
+    val restoreBackupPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.prepareRestoreFromUri(context, uri)
+        }
+    }
 
     val isOwner by viewModel.isGlobalOwner.collectAsStateWithLifecycle()
     val canControlMaintenance by viewModel.canControlMaintenanceMode.collectAsStateWithLifecycle()
@@ -2181,28 +2195,15 @@ fun AdminConsoleScreen(
                 }
 
                 if (isAdmin) {
-                    Card(
-                        shape = MaterialTheme.shapes.large,
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        border = BorderStroke(1.dp, aermColors.hairline)
-                    ) {
-                        Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text("Organization Backup & Diagnostics", style = MaterialTheme.typography.titleLarge)
-                            Text(
-                                "Export a full JSON snapshot of AERM teams, member directory, tasks, and workspace logs.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            OutlinedButton(
-                                onClick = { viewModel.exportWorkspaceBackup() },
-                                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("export_backup_button")
-                            ) {
-                                Icon(Icons.Outlined.Download, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text("Export AERM JSON Backup")
-                            }
+                    BackupRestoreCard(
+                        isExporting = isExportingBackup,
+                        isRestoring = isRestoringBackup,
+                        progressLabel = backupProgressLabel,
+                        onExportClick = { viewModel.exportWorkspaceBackup() },
+                        onPickRestoreFile = {
+                            restoreBackupPicker.launch(arrayOf("application/json", "text/plain", "*/*"))
                         }
-                    }
+                    )
                 }
             }
 
@@ -2312,40 +2313,19 @@ fun AdminConsoleScreen(
         )
     }
 
-    if (!backupJson.isNullOrBlank()) {
-        AlertDialog(
-            onDismissRequest = { viewModel.clearBackupPreview() },
-            title = { Text("AERM JSON Backup") },
-            text = {
-                Text(
-                    text = backupJson.orEmpty().take(2500),
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.verticalScroll(rememberScrollState())
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = "application/json"
-                        putExtra(Intent.EXTRA_SUBJECT, "AERM Backup Snapshot")
-                        putExtra(Intent.EXTRA_TEXT, backupJson)
-                    }
-                    runCatching {
-                        context.startActivity(Intent.createChooser(shareIntent, "Export Workspace JSON Backup"))
-                    }
-                }) {
-                    Icon(Icons.Rounded.Share, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Share JSON")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.clearBackupPreview() }) {
-                    Text("Close")
-                }
-            }
-        )
-    }
+    BackupRestoreDialogsHost(
+        exportResult = backupExportResult,
+        restorePreview = backupRestorePreview,
+        isRestoring = isRestoringBackup,
+        progressLabel = backupProgressLabel,
+        restoreReport = backupRestoreReport,
+        onSaveBackupToUri = { uri -> viewModel.saveBackupToUri(context, uri) },
+        onPrepareShareFile = { onReady -> viewModel.prepareBackupShareFile(context, onReady) },
+        onDismissExport = { viewModel.clearBackupPreview() },
+        onConfirmRestore = { viewModel.confirmNonDestructiveRestore() },
+        onDismissRestorePreview = { viewModel.clearRestorePreview() },
+        onDismissRestoreReport = { viewModel.clearRestoreReport() }
+    )
 
     inspectedInviteSlot?.let { slot ->
         val canModifySlot = isAdmin || (isCore && slot.createdByUid == viewModel.userId)

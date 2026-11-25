@@ -826,11 +826,11 @@ service cloud.firestore {
         allow create: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(taskId) &&
-          isValidTask(incoming(), workspaceId) &&
-          incoming().createdByUid == request.auth.uid &&
-          (!('isPriority' in incoming()) || incoming().isPriority == false || isWorkspaceAdminOrOwner(workspaceId)) && (
+          isValidTask(incoming(), workspaceId) && (
             isWorkspaceAdminOrOwner(workspaceId) ||
-            (isWorkspaceMember(workspaceId) &&
+            (incoming().createdByUid == request.auth.uid &&
+              (!('isPriority' in incoming()) || incoming().isPriority == false) &&
+              isWorkspaceMember(workspaceId) &&
               inMemberTeam(workspaceId, incoming().teamId) &&
               memberRoleForTeam(workspaceId, incoming().teamId) in ['core', 'team_head', 'leader'])
           );
@@ -885,8 +885,8 @@ service cloud.firestore {
         allow create: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(postId) &&
-          (isWorkspaceMember(workspaceId) || isGlobalOwner()) &&
-          incoming().authorUid == request.auth.uid &&
+          (isWorkspaceAdminOrOwner(workspaceId) ||
+            ((isWorkspaceMember(workspaceId) || isGlobalOwner()) && incoming().authorUid == request.auth.uid)) &&
           isValidFeedPost(incoming(), workspaceId);
 
         allow update: if isSignedIn() &&
@@ -921,8 +921,8 @@ service cloud.firestore {
             isValidWorkspaceId(workspaceId) &&
             isValidId(postId) &&
             docId == 'file' &&
-            (isWorkspaceMember(workspaceId) || isGlobalOwner()) &&
-            incoming().authorUid == request.auth.uid &&
+            (isWorkspaceAdminOrOwner(workspaceId) ||
+              ((isWorkspaceMember(workspaceId) || isGlobalOwner()) && incoming().authorUid == request.auth.uid)) &&
             isValidFeedAttachment(incoming(), workspaceId, postId);
 
           allow update: if false;
@@ -960,7 +960,7 @@ service cloud.firestore {
           isValidWorkspaceId(workspaceId) &&
           isValidId(meetingId) &&
           isValidMeeting(incoming(), workspaceId) && (
-            (isWorkspaceAdminOrOwner(workspaceId) && incoming().organizerUid == request.auth.uid) ||
+            isWorkspaceAdminOrOwner(workspaceId) ||
             (incoming().scope == 'specific_team' &&
               isWorkspaceMember(workspaceId) &&
               inMemberTeam(workspaceId, incoming().targetTeamId) &&
@@ -1023,11 +1023,11 @@ service cloud.firestore {
             isValidWorkspaceId(workspaceId) &&
             isValidId(meetingId) &&
             (docId == 'file' || docId.matches('^chunk_[0-9]+$')) &&
-            incoming().authorUid == request.auth.uid &&
             isValidMomDoc(incoming(), workspaceId, meetingId) &&
             exists(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)) && (
               isWorkspaceAdminOrOwner(workspaceId) ||
-              get(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)).data.organizerUid == request.auth.uid
+              (incoming().authorUid == request.auth.uid &&
+                get(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)).data.organizerUid == request.auth.uid)
             );
 
           allow delete: if isSignedIn() &&
@@ -1062,11 +1062,11 @@ service cloud.firestore {
         allow create: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(requestId) &&
-          isValidMeetingRequest(incoming(), workspaceId) &&
-          incoming().requestedByUid == request.auth.uid &&
-          incoming().status == 'pending' && (
+          isValidMeetingRequest(incoming(), workspaceId) && (
             isWorkspaceAdminOrOwner(workspaceId) ||
-            (isWorkspaceMember(workspaceId) &&
+            (incoming().requestedByUid == request.auth.uid &&
+              incoming().status == 'pending' &&
+              isWorkspaceMember(workspaceId) &&
               inMemberTeam(workspaceId, incoming().teamId) &&
               memberRoleForTeam(workspaceId, incoming().teamId) in ['leader', 'team_head', 'core'])
           );
@@ -1168,11 +1168,11 @@ service cloud.firestore {
         allow create: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(requestId) &&
-          isValidMemberJoinRequest(incoming(), workspaceId) &&
-          incoming().requestedByUid == request.auth.uid &&
-          incoming().status == 'pending' && (
+          isValidMemberJoinRequest(incoming(), workspaceId) && (
             isWorkspaceAdminOrOwner(workspaceId) ||
-            isWorkspaceTeamHead(workspaceId, incoming().teamId)
+            (incoming().requestedByUid == request.auth.uid &&
+              incoming().status == 'pending' &&
+              isWorkspaceTeamHead(workspaceId, incoming().teamId))
           );
 
         allow update: if isSignedIn() &&
@@ -1251,11 +1251,13 @@ service cloud.firestore {
         allow create: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(requestId) &&
-          (isWorkspaceMember(workspaceId) || isGlobalOwner()) &&
-          isValidLeaveRequest(incoming(), workspaceId) &&
-          incoming().uid == request.auth.uid &&
-          incoming().status == 'pending' &&
-          incoming().reviewedByUid == '';
+          isValidLeaveRequest(incoming(), workspaceId) && (
+            isLeaveApprover(workspaceId) ||
+            ((isWorkspaceMember(workspaceId) || isGlobalOwner()) &&
+              incoming().uid == request.auth.uid &&
+              incoming().status == 'pending' &&
+              incoming().reviewedByUid == '')
+          );
 
         allow update: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
@@ -1301,11 +1303,12 @@ service cloud.firestore {
         allow create: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(announcementId) &&
-          isValidAnnouncement(incoming(), workspaceId) &&
-          incoming().authorUid == request.auth.uid && (
+          isValidAnnouncement(incoming(), workspaceId) && (
             isWorkspaceAdminOrOwner(workspaceId) ||
-            isWorkspaceCore(workspaceId) ||
-            (isWorkspaceTeamHead(workspaceId, incoming().targetTeamId) && incoming().scope == 'specific_team')
+            (incoming().authorUid == request.auth.uid && (
+              isWorkspaceCore(workspaceId) ||
+              (isWorkspaceTeamHead(workspaceId, incoming().targetTeamId) && incoming().scope == 'specific_team')
+            ))
           );
 
         // Author-only edit: ONLY the user who created the announcement may edit it.
@@ -1353,8 +1356,8 @@ service cloud.firestore {
             isValidWorkspaceId(workspaceId) &&
             isValidId(announcementId) &&
             docId == 'file' &&
-            (isWorkspaceMember(workspaceId) || isGlobalOwner()) &&
-            incoming().authorUid == request.auth.uid &&
+            (isWorkspaceAdminOrOwner(workspaceId) ||
+              ((isWorkspaceMember(workspaceId) || isGlobalOwner()) && incoming().authorUid == request.auth.uid)) &&
             isValidFeedAttachment(incoming(), workspaceId, announcementId);
 
           allow update: if isSignedIn() &&

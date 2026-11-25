@@ -2534,6 +2534,257 @@ test("Operations Upgrade: Priority Tasks, Meeting MOM & Soft-Delete, Leave Cance
   );
 });
 
+test("Backup Restore: Admin/Owner can restore missing historical docs authored by others; regular members denied", async () => {
+  await seedOrganization();
+  const ts = pastTs();
+  const ADMIN_UID = "backup_admin_91";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("workspaces").doc("aerm_main").collection("memberships").doc(ADMIN_UID).set({
+      uid: ADMIN_UID,
+      workspaceId: "aerm_main",
+      memberIdDisplay: "AERM-ADM91",
+      memberIdNormalized: "AERM-ADM91",
+      teamId: "executive",
+      teamName: "Executive",
+      teamIds: ["executive"],
+      teamNames: ["Executive"],
+      role: "admin",
+      isTechMember: false,
+      designation: "Operations Admin",
+      displayName: "Backup Admin",
+      email: "backup.admin@aerm.org",
+      allowedViewerUids: [OWNER_UID, ADMIN_UID],
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  });
+
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const invMemberDb = testEnv.authenticatedContext(INV_MEMBER_UID).firestore();
+  const wsAdmin = adminDb.collection("workspaces").doc("aerm_main");
+  const wsMember = invMemberDb.collection("workspaces").doc("aerm_main");
+
+  // 1. Admin restores a historical task originally created by INV_HEAD_UID
+  await assertSucceeds(
+    wsAdmin.collection("tasks").doc("restored_task_1").set({
+      workspaceId: "aerm_main",
+      teamId: "investigation",
+      teamName: "Investigation",
+      title: "Restored Historical Task",
+      description: "Migrated cleanly from full JSON backup",
+      createdByUid: INV_HEAD_UID,
+      createdByName: "Investigation Head",
+      assigneeUids: [INV_MEMBER_UID],
+      assigneeNames: ["Rahul"],
+      status: "completed",
+      isPriority: true,
+      deadlineEpochMs: Date.now() - 86400000,
+      requiredHours: 4,
+      checkpointIds: ["cp_1", "cp_2"],
+      checkpointTitles: ["Audit", "Report"],
+      checkpointDoneFlags: [true, true],
+      allowedViewerUids: [OWNER_UID, ADMIN_UID, INV_HEAD_UID, INV_MEMBER_UID],
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  // Regular member cannot forge a task authored by someone else
+  await assertFails(
+    wsMember.collection("tasks").doc("forged_task_1").set({
+      workspaceId: "aerm_main",
+      teamId: "investigation",
+      teamName: "Investigation",
+      title: "Forged Task",
+      description: "Denied",
+      createdByUid: INV_HEAD_UID,
+      createdByName: "Investigation Head",
+      assigneeUids: [INV_MEMBER_UID],
+      assigneeNames: ["Rahul"],
+      status: "pending",
+      isPriority: false,
+      deadlineEpochMs: Date.now() + 86400000,
+      requiredHours: 2,
+      checkpointIds: ["cp_f1"],
+      checkpointTitles: ["Step 1"],
+      checkpointDoneFlags: [false],
+      allowedViewerUids: [OWNER_UID, INV_HEAD_UID, INV_MEMBER_UID],
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 2. Admin restores a historical meeting + MOM chunks originally organized/authored by INV_HEAD_UID
+  await assertSucceeds(
+    wsAdmin.collection("meetings").doc("restored_meet_1").set({
+      workspaceId: "aerm_main",
+      scope: "specific_team",
+      targetTeamId: "investigation",
+      targetTeamName: "Investigation",
+      targetTeamIds: ["investigation"],
+      targetTeamNames: ["Investigation"],
+      invitedMemberUids: [],
+      invitedMemberNames: [],
+      subject: "Restored Q3 Sync",
+      description: "Restored historical meeting record",
+      platform: "google_meet",
+      meetingLink: "https://meet.google.com/rst-q3-sync",
+      scheduledAtEpochMs: Date.now() - 7200000,
+      organizerUid: INV_HEAD_UID,
+      organizerName: "Investigation Head",
+      status: "completed",
+      isDeleted: false,
+      momFileName: "q3_mom.pdf",
+      momMimeType: "application/pdf",
+      momSizeBytes: 120000,
+      allowedViewerUids: [OWNER_UID, ADMIN_UID, INV_HEAD_UID, INV_MEMBER_UID],
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    wsAdmin.collection("meetings").doc("restored_meet_1").collection("mom").doc("file").set({
+      workspaceId: "aerm_main",
+      postId: "restored_meet_1",
+      authorUid: INV_HEAD_UID,
+      fileName: "q3_mom.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 120000,
+      dataBase64: "JVBERi0xLjQK",
+      chunkCount: 1,
+      chunkIndex: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 3. Admin restores a historical approved leave request belonging to INV_MEMBER_UID
+  await assertSucceeds(
+    wsAdmin.collection("leaveRequests").doc("restored_leave_1").set({
+      workspaceId: "aerm_main",
+      uid: INV_MEMBER_UID,
+      displayName: "Rahul",
+      teamId: "investigation",
+      teamName: "Investigation",
+      startDateKey: "2026-10-10",
+      endDateKey: "2026-10-12",
+      reason: "Medical recovery",
+      status: "approved",
+      reviewedByUid: OWNER_UID,
+      reviewedByName: "Owner",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  // Regular member cannot directly create an already-approved leave
+  await assertFails(
+    wsMember.collection("leaveRequests").doc("forged_leave_1").set({
+      workspaceId: "aerm_main",
+      uid: INV_MEMBER_UID,
+      displayName: "Rahul",
+      teamId: "investigation",
+      teamName: "Investigation",
+      startDateKey: "2026-11-10",
+      endDateKey: "2026-11-12",
+      reason: "Self-approved attempt",
+      status: "approved",
+      reviewedByUid: OWNER_UID,
+      reviewedByName: "Owner",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 4. Admin restores a historical feedPost (with Google Drive link) + attachment authored by INV_MEMBER_UID
+  await assertSucceeds(
+    wsAdmin.collection("feedPosts").doc("restored_post_1").set({
+      workspaceId: "aerm_main",
+      authorUid: INV_MEMBER_UID,
+      authorName: "Rahul",
+      teamId: "investigation",
+      teamName: "Investigation",
+      caption: "Field evidence uploaded to Drive",
+      fileName: "evidence_pack.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 42000,
+      driveFileId: "1AbCdEfGhIjKlMnOpQrStUv",
+      driveWebUrl: "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUv/view",
+      storageOwnerEmail: "rahul@aerm.org",
+      allowedViewerUids: [OWNER_UID, ADMIN_UID, INV_MEMBER_UID],
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    wsAdmin.collection("feedPosts").doc("restored_post_1").collection("attachment").doc("file").set({
+      workspaceId: "aerm_main",
+      postId: "restored_post_1",
+      authorUid: INV_MEMBER_UID,
+      fileName: "evidence_pack.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 42000,
+      dataBase64: "JVBERi0xLjQK",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  // Regular member cannot forge a feedPost authored by someone else
+  await assertFails(
+    wsMember.collection("feedPosts").doc("forged_post_1").set({
+      workspaceId: "aerm_main",
+      authorUid: INV_HEAD_UID,
+      authorName: "Investigation Head",
+      teamId: "investigation",
+      teamName: "Investigation",
+      caption: "Impersonated post",
+      fileName: "fake.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 120,
+      driveFileId: "inline_fake",
+      driveWebUrl: "aerm://attachment/forged_post_1",
+      storageOwnerEmail: "head@aerm.org",
+      allowedViewerUids: [OWNER_UID, INV_MEMBER_UID],
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 5. Admin restores a historical announcement + attachment authored by INV_HEAD_UID
+  await assertSucceeds(
+    wsAdmin.collection("announcements").doc("restored_ann_1").set({
+      workspaceId: "aerm_main",
+      scope: "specific_team",
+      targetTeamId: "investigation",
+      targetTeamName: "Investigation",
+      title: "Restored Notice",
+      body: "Historical team guideline",
+      authorUid: INV_HEAD_UID,
+      authorName: "Investigation Head",
+      authorRole: "team_head",
+      fileName: "notice.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 5120,
+      hasInlineAttachment: true,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    wsAdmin.collection("announcements").doc("restored_ann_1").collection("attachment").doc("file").set({
+      workspaceId: "aerm_main",
+      postId: "restored_ann_1",
+      authorUid: INV_HEAD_UID,
+      fileName: "notice.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 5120,
+      dataBase64: "JVBERi0xLjQK",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+});
+
 
 
 

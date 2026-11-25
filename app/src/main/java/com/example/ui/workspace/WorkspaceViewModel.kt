@@ -6,11 +6,18 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
+import android.provider.OpenableColumns
+import com.example.core.AermBackupManager
 import com.example.core.AermNotificationManager
+import com.example.core.BackupExportResult
+import com.example.core.BackupRestorePreview
+import com.example.core.BackupRestoreReport
 import com.example.core.CryptoUtils
 import com.example.core.MandatoryUpdateInfo
 import com.example.core.OtaUpdateManager
 import com.example.core.SessionPreferences
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.example.data.model.AttendanceRecord
 import com.example.data.model.AttendanceStatus
 import com.example.data.model.DepartmentInfo
@@ -117,8 +124,23 @@ class WorkspaceViewModel(
     private val _uploadState = MutableStateFlow<DriveUploadState>(DriveUploadState.Idle)
     val uploadState: StateFlow<DriveUploadState> = _uploadState.asStateFlow()
 
-    private val _backupJsonPreview = MutableStateFlow<String?>(null)
-    val backupJsonPreview: StateFlow<String?> = _backupJsonPreview.asStateFlow()
+    private val _backupExportResult = MutableStateFlow<BackupExportResult?>(null)
+    val backupExportResult: StateFlow<BackupExportResult?> = _backupExportResult.asStateFlow()
+
+    private val _isExportingBackup = MutableStateFlow(false)
+    val isExportingBackup: StateFlow<Boolean> = _isExportingBackup.asStateFlow()
+
+    private val _backupRestorePreview = MutableStateFlow<BackupRestorePreview?>(null)
+    val backupRestorePreview: StateFlow<BackupRestorePreview?> = _backupRestorePreview.asStateFlow()
+
+    private val _isRestoringBackup = MutableStateFlow(false)
+    val isRestoringBackup: StateFlow<Boolean> = _isRestoringBackup.asStateFlow()
+
+    private val _backupRestoreReport = MutableStateFlow<BackupRestoreReport?>(null)
+    val backupRestoreReport: StateFlow<BackupRestoreReport?> = _backupRestoreReport.asStateFlow()
+
+    private val _backupProgressLabel = MutableStateFlow<String?>(null)
+    val backupProgressLabel: StateFlow<String?> = _backupProgressLabel.asStateFlow()
 
     private val _myPrivatePii = MutableStateFlow<MemberPrivatePii?>(null)
     val myPrivatePii: StateFlow<MemberPrivatePii?> = _myPrivatePii.asStateFlow()
@@ -674,7 +696,15 @@ class WorkspaceViewModel(
     }
 
     fun clearBackupPreview() {
-        _backupJsonPreview.value = null
+        _backupExportResult.value = null
+    }
+
+    fun clearRestorePreview() {
+        _backupRestorePreview.value = null
+    }
+
+    fun clearRestoreReport() {
+        _backupRestoreReport.value = null
     }
 
     private fun postBanner(text: String, isError: Boolean = false) {
@@ -2568,21 +2598,134 @@ class WorkspaceViewModel(
         val membership = myMembership.value
         val adminActive = isGlobalOwner.value || membership?.isAdminOrOwner() == true
         if (!adminActive) {
-            postBanner("Only Admins can export workspace backups.", isError = true)
+            postBanner("Only Admins and Owners can export full workspace backups.", isError = true)
             return
         }
+        if (_isExportingBackup.value || _isRestoringBackup.value) return
         viewModelScope.launch {
-            val res = repository.exportWorkspaceBackupJson(
-                workspaceId = ws.id,
-                viewerUid = currentUserId,
-                isAdminOrOwner = true,
-                teamIds = membership?.allTeamIds().orEmpty()
-            )
+            _isExportingBackup.value = true
+            _backupProgressLabel.value = "Starting read-only full backup..."
+            try {
+                val res = repository.exportFullWorkspaceBackup(
+                    workspaceId = ws.id,
+                    callerUid = currentUserId,
+                    onProgress = { label -> _backupProgressLabel.value = label }
+                )
+                if (res.isSuccess) {
+                    val export = res.getOrThrow()
+                    _backupExportResult.value = export
+                    postBanner(
+                        "Full backup ready: ${export.summary.totalDocuments} records & ${export.summary.uploadedFileReferencesCount} file links."
+                    )
+                } else {
+                    postBanner(res.exceptionOrNull()?.localizedMessage ?: "Backup export failed.", isError = true)
+                }
+            } finally {
+                _isExportingBackup.value = false
+                _backupProgressLabel.value = null
+            }
+        }
+    }
+
+    fun saveBackupToUri(context: Context, destinationUri: Uri) {
+        val export = _backupExportResult.value ?: return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(destinationUri)?.use { out ->
+                        out.write(export.jsonText.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: error("Could not open destination file for writing.")
+                }
+            }
             if (res.isSuccess) {
-                _backupJsonPreview.value = res.getOrThrow()
-                postBanner("AERM backup snapshot generated.")
+                postBanner("Backup file saved safely to your device.")
             } else {
-                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Backup export failed.", isError = true)
+                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Could not save backup file.", isError = true)
+            }
+        }
+    }
+
+    fun prepareBackupShareFile(context: Context, onReady: (File) -> Unit) {
+        val export = _backupExportResult.value ?: return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                AermBackupManager.writeBackupToCacheFile(context, export.fileName, export.jsonText)
+            }
+            if (res.isSuccess) {
+                onReady(res.getOrThrow())
+            } else {
+                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Could not prepare backup file for sharing.", isError = true)
+            }
+        }
+    }
+
+    fun prepareRestoreFromUri(context: Context, sourceUri: Uri) {
+        val membership = myMembership.value
+        val adminActive = isGlobalOwner.value || membership?.isAdminOrOwner() == true
+        if (!adminActive) {
+            postBanner("Only Admins and Owners can restore workspace backups.", isError = true)
+            return
+        }
+        if (_isExportingBackup.value || _isRestoringBackup.value) return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    var fileName = "AERM_Backup.json"
+                    context.contentResolver.query(sourceUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) {
+                                val resolved = cursor.getString(idx)
+                                if (!resolved.isNullOrBlank()) fileName = resolved
+                            }
+                        }
+                    }
+                    val rawText = context.contentResolver.openInputStream(sourceUri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        ?: error("Could not read selected backup file.")
+                    AermBackupManager.inspectBackupJson(fileName, rawText).getOrThrow()
+                }
+            }
+            if (res.isSuccess) {
+                _backupRestorePreview.value = res.getOrThrow()
+            } else {
+                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Invalid backup JSON file.", isError = true)
+            }
+        }
+    }
+
+    fun confirmNonDestructiveRestore() {
+        val preview = _backupRestorePreview.value ?: return
+        val ws = _activeWorkspaceId.value
+        val membership = myMembership.value
+        val adminActive = isGlobalOwner.value || membership?.isAdminOrOwner() == true
+        if (!adminActive) {
+            postBanner("Only Admins and Owners can restore workspace backups.", isError = true)
+            return
+        }
+        if (_isRestoringBackup.value) return
+        viewModelScope.launch {
+            _isRestoringBackup.value = true
+            _backupProgressLabel.value = "Verifying existing records (non-destructive)..."
+            try {
+                val res = repository.restoreFullWorkspaceBackupNonDestructive(
+                    workspaceId = ws.id,
+                    rawJson = preview.rawJson,
+                    onProgress = { label -> _backupProgressLabel.value = label }
+                )
+                if (res.isSuccess) {
+                    val report = res.getOrThrow()
+                    _backupRestorePreview.value = null
+                    _backupRestoreReport.value = report
+                    postBanner(
+                        "Restore complete: ${report.restoredCount} missing restored, ${report.skippedExistingCount} existing untouched."
+                    )
+                } else {
+                    postBanner(res.exceptionOrNull()?.localizedMessage ?: "Backup restore failed.", isError = true)
+                }
+            } finally {
+                _isRestoringBackup.value = false
+                _backupProgressLabel.value = null
             }
         }
     }

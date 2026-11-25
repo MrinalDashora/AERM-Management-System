@@ -2,6 +2,9 @@ package com.example.data.repository
 
 import android.content.Context
 import com.example.R
+import com.example.core.AermBackupManager
+import com.example.core.BackupExportResult
+import com.example.core.BackupRestoreReport
 import com.example.core.CryptoUtils
 import com.example.data.model.AttendanceRecord
 import com.example.data.model.AttendanceStatus
@@ -4786,94 +4789,46 @@ class AermRepository(
     }
 
     // -------------------------------------------------------------------------
-    // Database Backup & Recovery (JSON Snapshot Export)
+    // Complete Database Backup & Non-Destructive Recovery
     // -------------------------------------------------------------------------
-    suspend fun exportWorkspaceBackupJson(
+    suspend fun exportFullWorkspaceBackup(
         workspaceId: String,
-        viewerUid: String,
-        isAdminOrOwner: Boolean = true,
-        teamIds: List<String> = emptyList()
-    ): Result<String> {
+        callerUid: String,
+        onProgress: (String) -> Unit = {}
+    ): Result<BackupExportResult> {
         requireUserId()
         return try {
-            val wsRef = db.collection("workspaces").document(workspaceId)
-            val members = wsRef.collection("memberships").get().await()
-                .toObjects(WorkspaceMembership::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            val qTeams = teamIds.map { it.trim() }.filter { it.isNotBlank() && it != "executive" }.distinct().take(9)
-            val tasks = when {
-                isAdminOrOwner -> wsRef.collection("tasks").get().await()
-                    .toObjects(WorkspaceTask::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                qTeams.isEmpty() -> emptyList()
-                qTeams.size == 1 -> wsRef.collection("tasks").whereEqualTo("teamId", qTeams.first()).get().await()
-                    .toObjects(WorkspaceTask::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                else -> wsRef.collection("tasks").whereIn("teamId", qTeams).get().await()
-                    .toObjects(WorkspaceTask::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            }
-            val posts = wsRef.collection("feedPosts").get().await()
-                .toObjects(FeedPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            val meetingTeams = (listOf("all") + qTeams).distinct().take(10)
-            val meetingsQuery = if (isAdminOrOwner) {
-                wsRef.collection("meetings")
-            } else {
-                wsRef.collection("meetings").whereIn("targetTeamId", meetingTeams)
-            }
-            val meetings = meetingsQuery.get().await()
-                .toObjects(WorkspaceMeeting::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-
-            val root = JSONObject().apply {
-                put("workspaceId", workspaceId)
-                put("exportedAtEpochMs", System.currentTimeMillis())
-                put("members", JSONArray(members.map { m ->
-                    JSONObject().apply {
-                        put("uid", m.uid)
-                        put("memberIdDisplay", m.memberIdDisplay)
-                        put("displayName", m.displayName)
-                        put("email", m.email)
-                        put("teamName", m.teamName)
-                        put("role", m.role)
-                        put("designation", m.designation)
-                    }
-                }))
-                put("tasks", JSONArray(tasks.map { t ->
-                    JSONObject().apply {
-                        put("id", t.id)
-                        put("title", t.title)
-                        put("description", t.description)
-                        put("teamId", t.teamId)
-                        put("teamName", t.teamName)
-                        put("status", t.status)
-                        put("deadlineEpochMs", t.deadlineEpochMs)
-                        put("requiredHours", t.requiredHours)
-                        put("checkpoints", JSONArray(t.checkpointTitles))
-                        put("doneFlags", JSONArray(t.checkpointDoneFlags))
-                    }
-                }))
-                put("feedPosts", JSONArray(posts.map { p ->
-                    JSONObject().apply {
-                        put("id", p.id)
-                        put("authorName", p.authorName)
-                        put("teamName", p.teamName)
-                        put("caption", p.caption)
-                        put("fileName", p.fileName)
-                        put("driveWebUrl", p.driveWebUrl)
-                    }
-                }))
-                put("meetings", JSONArray(meetings.map { m ->
-                    JSONObject().apply {
-                        put("id", m.id)
-                        put("subject", m.subject)
-                        put("platform", m.platform)
-                        put("meetingLink", m.meetingLink)
-                        put("scheduledAtEpochMs", m.scheduledAtEpochMs)
-                        put("organizerName", m.organizerName)
-                    }
-                }))
-            }
-            Result.success(root.toString(2))
+            AermBackupManager.exportFullBackup(
+                db = db,
+                workspaceId = workspaceId,
+                callerUid = callerUid,
+                onProgress = onProgress
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.LIST, "workspaces/$workspaceId", auth)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun restoreFullWorkspaceBackupNonDestructive(
+        workspaceId: String,
+        rawJson: String,
+        onProgress: (String) -> Unit = {}
+    ): Result<BackupRestoreReport> {
+        requireUserId()
+        return try {
+            AermBackupManager.restoreFullBackupNonDestructive(
+                db = db,
+                targetWorkspaceId = workspaceId,
+                rawJson = rawJson,
+                onProgress = onProgress
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "workspaces/$workspaceId", auth)
             Result.failure(e)
         }
     }

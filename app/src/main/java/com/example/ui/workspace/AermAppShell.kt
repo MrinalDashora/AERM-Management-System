@@ -2,6 +2,7 @@ package com.example.ui.workspace
 
 import android.Manifest
 import android.os.Build
+import com.example.BuildConfig
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -290,7 +291,7 @@ fun AermAppShell(
                                     val teamSubtitle = myMembership?.primaryTeamDisplay().orEmpty()
                                         .ifBlank { if (isOwner) "Organization Owner" else "AERM Workspace" }
                                     Text(
-                                        text = "AERM • $teamSubtitle",
+                                        text = "AERM v${BuildConfig.VERSION_NAME} • $teamSubtitle",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
