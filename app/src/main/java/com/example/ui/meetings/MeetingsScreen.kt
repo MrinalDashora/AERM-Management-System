@@ -1642,7 +1642,7 @@ private fun SubmitMeetingMomSheet(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "Attach a MOM file (PDF, Doc, Image up to 700 KB) or type the meeting notes below. Once submitted, the meeting status will change to Completed and all attendees can read the MOM.",
+                    text = "Attach a MOM file (PDF, Doc, Image) or type the meeting notes below. Once submitted, the meeting status will change to Completed and all attendees can read the MOM.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(12.dp)

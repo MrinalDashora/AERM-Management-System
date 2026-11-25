@@ -134,6 +134,13 @@ service cloud.firestore {
       return isGlobalOwner() || (isWorkspaceMember(wsId) && memberRole(wsId) in ['owner', 'admin']);
     }
 
+    function isLeaveApprover(wsId) {
+      return isWorkspaceAdminOrOwner(wsId) ||
+        (isSignedIn() && isValidWorkspaceId(wsId) &&
+          exists(/databases/$(database)/documents/workspaces/$(wsId)) &&
+          (request.auth.uid in get(/databases/$(database)/documents/workspaces/$(wsId)).data.adminUids));
+    }
+
     function isUidWorkspaceAdminOrOwner(wsId, targetUid) {
       return (exists(/databases/$(database)/documents/systemConfig/global) &&
         get(/databases/$(database)/documents/systemConfig/global).data.ownerUid == targetUid) ||
@@ -360,6 +367,22 @@ service cloud.firestore {
         isValidTimestamp(data.updatedAt);
     }
 
+    function isValidMomDoc(data, wsId, meetingId) {
+      return data.keys().hasAll(['workspaceId', 'postId', 'authorUid', 'fileName', 'mimeType', 'sizeBytes', 'dataBase64', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'postId', 'authorUid', 'fileName', 'mimeType', 'sizeBytes', 'dataBase64', 'chunkCount', 'chunkIndex', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == wsId &&
+        data.postId == meetingId &&
+        isStringBounded(data.authorUid, 1, 128) &&
+        isStringBounded(data.fileName, 1, 200) &&
+        isStringBounded(data.mimeType, 1, 120) &&
+        data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 50000000 &&
+        isStringBounded(data.dataBase64, 1, 950000) &&
+        (!('chunkCount' in data) || (data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 100)) &&
+        (!('chunkIndex' in data) || (data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 100)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
     function isValidMeeting(data, wsId) {
       return data.keys().hasOnly(['workspaceId', 'subject', 'description', 'platform', 'meetingLink', 'scheduledAtEpochMs', 'organizerUid', 'organizerName', 'scope', 'targetTeamId', 'targetTeamName', 'targetTeamIds', 'targetTeamNames', 'invitedMemberUids', 'invitedMemberNames', 'allowedViewerUids', 'status', 'momSummary', 'momFileName', 'momMimeType', 'momSizeBytes', 'hasMomAttachment', 'momSubmittedByUid', 'momSubmittedByName', 'momSubmittedAt', 'isDeleted', 'deletedByUid', 'deletedByName', 'deletedAt', 'createdAt', 'updatedAt']) &&
         data.workspaceId == wsId &&
@@ -384,7 +407,7 @@ service cloud.firestore {
         (!('momSummary' in data) || (data.momSummary is string && data.momSummary.size() <= 4000)) &&
         (!('momFileName' in data) || (data.momFileName is string && data.momFileName.size() <= 200)) &&
         (!('momMimeType' in data) || (data.momMimeType is string && data.momMimeType.size() <= 120)) &&
-        (!('momSizeBytes' in data) || (data.momSizeBytes is int && data.momSizeBytes >= 0 && data.momSizeBytes <= 700000)) &&
+        (!('momSizeBytes' in data) || (data.momSizeBytes is int && data.momSizeBytes >= 0 && data.momSizeBytes <= 50000000)) &&
         (!('hasMomAttachment' in data) || data.hasMomAttachment is bool) &&
         (!('momSubmittedByUid' in data) || (data.momSubmittedByUid is string && data.momSubmittedByUid.size() <= 128)) &&
         (!('momSubmittedByName' in data) || (data.momSubmittedByName is string && data.momSubmittedByName.size() <= 100)) &&
@@ -974,7 +997,7 @@ service cloud.firestore {
           allow get: if isSignedIn() &&
             isValidWorkspaceId(workspaceId) &&
             isValidId(meetingId) &&
-            docId == 'file' && (
+            (docId == 'file' || docId.matches('^chunk_[0-9]+$')) && (
               isWorkspaceAdminOrOwner(workspaceId) ||
               (isWorkspaceMember(workspaceId) &&
                 exists(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)) && (
@@ -986,15 +1009,22 @@ service cloud.firestore {
 
           allow list: if isSignedIn() &&
             isValidWorkspaceId(workspaceId) &&
-            isValidId(meetingId) &&
-            isWorkspaceAdminOrOwner(workspaceId);
+            isValidId(meetingId) && (
+              isWorkspaceAdminOrOwner(workspaceId) ||
+              (isWorkspaceMember(workspaceId) &&
+                exists(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)) && (
+                  get(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)).data.targetTeamId == 'all' ||
+                  inMemberTeam(workspaceId, get(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)).data.targetTeamId) ||
+                  request.auth.uid in get(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)).data.allowedViewerUids
+                ))
+            );
 
           allow create, update: if isSignedIn() &&
             isValidWorkspaceId(workspaceId) &&
             isValidId(meetingId) &&
-            docId == 'file' &&
+            (docId == 'file' || docId.matches('^chunk_[0-9]+$')) &&
             incoming().authorUid == request.auth.uid &&
-            isValidFeedAttachment(incoming(), workspaceId, meetingId) &&
+            isValidMomDoc(incoming(), workspaceId, meetingId) &&
             exists(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)) && (
               isWorkspaceAdminOrOwner(workspaceId) ||
               get(/databases/$(database)/documents/workspaces/$(workspaceId)/meetings/$(meetingId)).data.organizerUid == request.auth.uid
@@ -1003,7 +1033,7 @@ service cloud.firestore {
           allow delete: if isSignedIn() &&
             isValidWorkspaceId(workspaceId) &&
             isValidId(meetingId) &&
-            docId == 'file' && (
+            (docId == 'file' || docId.matches('^chunk_[0-9]+$')) && (
               isWorkspaceAdminOrOwner(workspaceId) ||
               existing().authorUid == request.auth.uid
             );
@@ -1201,7 +1231,7 @@ service cloud.firestore {
         allow get: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(requestId) && (
-            isWorkspaceAdminOrOwner(workspaceId) ||
+            isLeaveApprover(workspaceId) ||
             (isWorkspaceMember(workspaceId) && (
               resource == null ||
               existing().uid == request.auth.uid ||
@@ -1211,7 +1241,7 @@ service cloud.firestore {
 
         allow list: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) && (
-            isWorkspaceAdminOrOwner(workspaceId) ||
+            isLeaveApprover(workspaceId) ||
             (isWorkspaceMember(workspaceId) && (
               resource.data.uid == request.auth.uid ||
               resource.data.status == 'approved'
@@ -1230,7 +1260,7 @@ service cloud.firestore {
         allow update: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(requestId) &&
-          isWorkspaceAdminOrOwner(workspaceId) &&
+          isLeaveApprover(workspaceId) &&
           isValidLeaveRequest(incoming(), workspaceId) &&
           incoming().createdAt == existing().createdAt &&
           incoming().uid == existing().uid &&
@@ -1239,7 +1269,7 @@ service cloud.firestore {
         allow delete: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(requestId) && (
-            isWorkspaceAdminOrOwner(workspaceId) ||
+            isLeaveApprover(workspaceId) ||
             (existing().uid == request.auth.uid && existing().status == 'pending')
           );
       }

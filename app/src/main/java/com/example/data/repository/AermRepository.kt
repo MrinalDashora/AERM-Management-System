@@ -3288,6 +3288,13 @@ class AermRepository(
         }
     }
 
+    data class MomAttachmentPayload(
+        val fileName: String,
+        val mimeType: String,
+        val sizeBytes: Long,
+        val base64Chunks: List<String>
+    )
+
     suspend fun submitMeetingMomAndComplete(
         workspaceId: String,
         meeting: WorkspaceMeeting,
@@ -3295,28 +3302,61 @@ class AermRepository(
         momFileName: String,
         momMimeType: String,
         momSizeBytes: Long,
-        momBase64: String,
+        momBase64Chunks: List<String>,
         submittedByName: String
     ): Result<Unit> {
         val uid = requireUserId()
         val meetingPath = "workspaces/$workspaceId/meetings/${meeting.id}"
         return try {
             val cleanSummary = momSummary.trim().take(4000)
-            val hasFile = momBase64.isNotBlank() && momFileName.isNotBlank()
+            val cleanChunks = momBase64Chunks.filter { it.isNotBlank() }
+            val hasFile = cleanChunks.isNotEmpty() && momFileName.isNotBlank()
             require(cleanSummary.isNotBlank() || hasFile) {
                 "Attach a MOM file or enter MOM notes before marking the meeting completed."
             }
             val cleanActor = submittedByName.trim().ifBlank { "Organizer" }.take(100)
+            val cleanFileName = momFileName.trim().take(200)
+            val cleanMimeType = momMimeType.trim().ifBlank { "application/octet-stream" }.take(120)
+            val safeSize = if (hasFile) momSizeBytes.coerceIn(0L, 50_000_000L) else 0L
             val meetingRef = db.document(meetingPath)
+
+            // Write additional chunks first (in groups of 5 to stay well under Firestore's 10 MiB batch cap)
+            if (hasFile && cleanChunks.size > 1) {
+                val extraIndices = (1 until cleanChunks.size).toList()
+                extraIndices.chunked(5).forEach { group ->
+                    val chunkBatch = db.batch()
+                    group.forEach { idx ->
+                        val chunkDocRef = meetingRef.collection("mom").document("chunk_$idx")
+                        chunkBatch.set(
+                            chunkDocRef,
+                            mapOf(
+                                "workspaceId" to workspaceId,
+                                "postId" to meeting.id,
+                                "authorUid" to uid,
+                                "fileName" to cleanFileName,
+                                "mimeType" to cleanMimeType,
+                                "sizeBytes" to safeSize,
+                                "dataBase64" to cleanChunks[idx],
+                                "chunkCount" to cleanChunks.size,
+                                "chunkIndex" to idx,
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    }
+                    chunkBatch.commit().await()
+                }
+            }
+
             val batch = db.batch()
             batch.update(
                 meetingRef,
                 mapOf(
                     "status" to "completed",
                     "momSummary" to cleanSummary,
-                    "momFileName" to if (hasFile) momFileName.trim().take(200) else "",
-                    "momMimeType" to if (hasFile) momMimeType.trim().ifBlank { "application/octet-stream" }.take(120) else "",
-                    "momSizeBytes" to if (hasFile) momSizeBytes.coerceIn(0L, 700_000L) else 0L,
+                    "momFileName" to if (hasFile) cleanFileName else "",
+                    "momMimeType" to if (hasFile) cleanMimeType else "",
+                    "momSizeBytes" to safeSize,
                     "hasMomAttachment" to hasFile,
                     "momSubmittedByUid" to uid,
                     "momSubmittedByName" to cleanActor,
@@ -3332,10 +3372,12 @@ class AermRepository(
                         "workspaceId" to workspaceId,
                         "postId" to meeting.id,
                         "authorUid" to uid,
-                        "fileName" to momFileName.trim().take(200),
-                        "mimeType" to momMimeType.trim().ifBlank { "application/octet-stream" }.take(120),
-                        "sizeBytes" to momSizeBytes.coerceIn(0L, 700_000L),
-                        "dataBase64" to momBase64,
+                        "fileName" to cleanFileName,
+                        "mimeType" to cleanMimeType,
+                        "sizeBytes" to safeSize,
+                        "dataBase64" to cleanChunks.first(),
+                        "chunkCount" to cleanChunks.size,
+                        "chunkIndex" to 0,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
@@ -3351,12 +3393,43 @@ class AermRepository(
         }
     }
 
-    suspend fun getMeetingMomAttachment(workspaceId: String, meetingId: String): Result<FeedAttachment?> {
+    suspend fun getMeetingMomAttachment(workspaceId: String, meetingId: String): Result<MomAttachmentPayload?> {
         requireUserId()
         val path = "workspaces/$workspaceId/meetings/$meetingId/mom/file"
         return try {
-            val snap = db.document(path).get().await()
-            Result.success(snap.toObject(FeedAttachment::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE))
+            val fileRef = db.document(path)
+            val snap = fileRef.get().await()
+            if (!snap.exists()) return Result.success(null)
+            val firstChunk = snap.getString("dataBase64").orEmpty()
+            if (firstChunk.isBlank()) return Result.success(null)
+            val fileName = snap.getString("fileName").orEmpty()
+            val mimeType = snap.getString("mimeType").orEmpty()
+            val sizeBytes = snap.getLong("sizeBytes") ?: 0L
+            val chunkCount = (snap.getLong("chunkCount") ?: 1L).toInt().coerceIn(1, 100)
+
+            val chunks = mutableListOf(firstChunk)
+            if (chunkCount > 1) {
+                val momCol = db.collection("workspaces")
+                    .document(workspaceId)
+                    .collection("meetings")
+                    .document(meetingId)
+                    .collection("mom")
+                for (idx in 1 until chunkCount) {
+                    val chunkSnap = momCol.document("chunk_$idx").get().await()
+                    val chunkData = chunkSnap.getString("dataBase64").orEmpty()
+                    if (chunkData.isNotBlank()) {
+                        chunks.add(chunkData)
+                    }
+                }
+            }
+            Result.success(
+                MomAttachmentPayload(
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    sizeBytes = sizeBytes,
+                    base64Chunks = chunks
+                )
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -4102,13 +4175,19 @@ class AermRepository(
     ): Flow<List<LeaveRequest>> = flow {
         val colPath = "workspaces/$workspaceId/leaveRequests"
         val baseRef = db.collection("workspaces").document(workspaceId).collection("leaveRequests")
+        fun parseDocs(docs: List<DocumentSnapshot>): List<LeaveRequest> =
+            docs.mapNotNull { doc ->
+                runCatching {
+                    doc.toObject(LeaveRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }.getOrNull()
+            }
         if (isAdminOrOwner) {
             emitAll(
                 baseRef.snapshots()
                     .map { snap ->
-                        snap.toObjects(LeaveRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        parseDocs(snap.documents)
                             .sortedWith(
-                                compareBy<LeaveRequest> { if (it.status == LeaveRequestStatus.PENDING.key) 0 else 1 }
+                                compareBy<LeaveRequest> { if (it.statusEnum() == LeaveRequestStatus.PENDING) 0 else 1 }
                                     .thenByDescending { it.startDateKey }
                                     .thenByDescending { it.createdAt ?: Timestamp(0, 0) }
                             )
@@ -4120,9 +4199,9 @@ class AermRepository(
             )
         } else {
             val ownFlow = baseRef.whereEqualTo("uid", viewerUid).snapshots()
-                .map { it.toObjects(LeaveRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                .map { parseDocs(it.documents) }
             val approvedFlow = baseRef.whereEqualTo("status", LeaveRequestStatus.APPROVED.key).snapshots()
-                .map { it.toObjects(LeaveRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                .map { parseDocs(it.documents) }
             emitAll(
                 combine(ownFlow, approvedFlow) { mine, approved ->
                     (mine + approved)
@@ -4136,6 +4215,27 @@ class AermRepository(
                     throw e
                 }
             )
+        }
+    }
+
+    suspend fun getLeaveRequestById(workspaceId: String, requestId: String): Result<LeaveRequest?> {
+        requireUserId()
+        val cleanId = requestId.trim()
+        if (cleanId.isBlank()) return Result.success(null)
+        val path = "workspaces/$workspaceId/leaveRequests/$cleanId"
+        return try {
+            val snap = db.document(path).get().await()
+            if (!snap.exists()) return Result.success(null)
+            Result.success(
+                runCatching {
+                    snap.toObject(LeaveRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }.getOrNull()
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path, auth)
+            Result.failure(e)
         }
     }
 

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Today
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -624,6 +625,10 @@ internal fun AttendanceTabContent(
     isAdminOrOwner: Boolean,
     currentUserId: String,
     memberships: List<WorkspaceMembership>,
+    highlightedLeaveId: String? = null,
+    leaveNavigationNotice: String? = null,
+    onDismissNotice: () -> Unit = {},
+    onRefreshLeaves: () -> Unit = {},
     onSubmitLeave: (startDateKey: String, endDateKey: String, reason: String, onComplete: (String?) -> Unit) -> Unit,
     onResolveLeave: (request: LeaveRequest, approve: Boolean) -> Unit,
     onCancelLeave: (request: LeaveRequest) -> Unit,
@@ -732,6 +737,33 @@ internal fun AttendanceTabContent(
             }
         }
 
+        if (!leaveNavigationNotice.isNullOrBlank()) {
+            item {
+                Card(
+                    shape = MaterialTheme.shapes.medium,
+                    colors = CardDefaults.cardColors(containerColor = aermColors.warningContainer),
+                    border = BorderStroke(1.dp, aermColors.warning.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = leaveNavigationNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = aermColors.warning,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = onDismissNotice, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Dismiss notice", tint = aermColors.warning)
+                        }
+                    }
+                }
+            }
+        }
+
         when (leaveRequestsState) {
             UiState.Loading -> {
                 item {
@@ -742,17 +774,57 @@ internal fun AttendanceTabContent(
             }
             is UiState.Error -> {
                 item {
-                    Text(leaveRequestsState.message, color = MaterialTheme.colorScheme.error)
+                    Card(
+                        shape = MaterialTheme.shapes.medium,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = leaveRequestsState.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            OutlinedButton(
+                                onClick = onRefreshLeaves,
+                                modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("retry_leaves_button")
+                            ) {
+                                Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Retry Sync")
+                            }
+                        }
+                    }
                 }
             }
             is UiState.Success -> {
                 // Admin & Owner Approval Queue
                 if (isAdminOrOwner) {
                     item {
-                        Text(
-                            text = "Pending Leave Approvals (${pendingRequests.size})",
-                            style = MaterialTheme.typography.titleLarge
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Pending Leave Approvals (${pendingRequests.size})",
+                                style = MaterialTheme.typography.titleLarge,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = onRefreshLeaves,
+                                modifier = Modifier.size(48.dp).testTag("refresh_leaves_button")
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Refresh,
+                                    contentDescription = "Refresh leave requests",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
                     }
                     if (pendingRequests.isEmpty()) {
                         item {
@@ -772,10 +844,20 @@ internal fun AttendanceTabContent(
                         }
                     } else {
                         items(pendingRequests, key = { "pending_${it.id}" }) { req ->
+                            val isHighlighted = highlightedLeaveId == req.id
                             Card(
                                 shape = MaterialTheme.shapes.large,
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (isHighlighted) {
+                                        aermColors.workspaceContainer.copy(alpha = 0.45f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surface
+                                    }
+                                ),
+                                border = BorderStroke(
+                                    if (isHighlighted) 2.dp else 1.dp,
+                                    MaterialTheme.colorScheme.primary.copy(alpha = if (isHighlighted) 0.9f else 0.45f)
+                                ),
                                 modifier = Modifier.fillMaxWidth().testTag("leave_approval_card_${req.id}")
                             ) {
                                 Column(

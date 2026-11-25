@@ -134,6 +134,8 @@ fun FeedScreen(
     val workspaceMeta by viewModel.workspaceMeta.collectAsStateWithLifecycle()
     val pendingFeedSubTab by viewModel.pendingFeedSubTab.collectAsStateWithLifecycle()
     val pendingOpenAnnouncementId by viewModel.pendingOpenAnnouncementId.collectAsStateWithLifecycle()
+    val pendingOpenLeaveId by viewModel.pendingOpenLeaveId.collectAsStateWithLifecycle()
+    val leaveNavigationNotice by viewModel.leaveNavigationNotice.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val aermColors = LocalAermColors.current
 
@@ -152,6 +154,7 @@ fun FeedScreen(
 
     var selectedSubTab by rememberSaveable { mutableStateOf(FeedSubTab.WORK_FEED) }
     var highlightedAnnouncementId by rememberSaveable { mutableStateOf<String?>(null) }
+    var highlightedLeaveId by rememberSaveable { mutableStateOf<String?>(null) }
     var showAnnouncementSheet by rememberSaveable { mutableStateOf(false) }
     var editingAnnouncement by remember { mutableStateOf<WorkspaceAnnouncement?>(null) }
     var editingFeedPost by remember { mutableStateOf<FeedPost?>(null) }
@@ -163,16 +166,21 @@ fun FeedScreen(
         }
     }
 
-    LaunchedEffect(pendingFeedSubTab, pendingOpenAnnouncementId, availableSubTabs) {
+    LaunchedEffect(pendingFeedSubTab, pendingOpenAnnouncementId, pendingOpenLeaveId, availableSubTabs) {
         val reqTab = pendingFeedSubTab
         val reqAnn = pendingOpenAnnouncementId
-        if (reqTab != null || reqAnn != null) {
+        val reqLeave = pendingOpenLeaveId
+        if (reqTab != null || reqAnn != null || reqLeave != null) {
             if (reqTab != null && reqTab in availableSubTabs) {
                 selectedSubTab = reqTab
             }
             if (reqAnn != null && FeedSubTab.ANNOUNCEMENTS in availableSubTabs) {
                 selectedSubTab = FeedSubTab.ANNOUNCEMENTS
                 highlightedAnnouncementId = reqAnn
+            }
+            if (reqLeave != null && FeedSubTab.ATTENDANCE in availableSubTabs) {
+                selectedSubTab = FeedSubTab.ATTENDANCE
+                highlightedLeaveId = reqLeave
             }
             viewModel.consumePendingFeedNavigation()
         }
@@ -471,6 +479,10 @@ fun FeedScreen(
                         isAdminOrOwner = isAdminOrOwner,
                         currentUserId = viewModel.userId,
                         memberships = memberships,
+                        highlightedLeaveId = highlightedLeaveId,
+                        leaveNavigationNotice = leaveNavigationNotice,
+                        onDismissNotice = { viewModel.dismissLeaveNavigationNotice() },
+                        onRefreshLeaves = { viewModel.refreshLeaveRequests() },
                         onSubmitLeave = { startKey, endKey, reason, onComplete ->
                             viewModel.submitLeaveRequest(startKey, endKey, reason, onComplete)
                         },

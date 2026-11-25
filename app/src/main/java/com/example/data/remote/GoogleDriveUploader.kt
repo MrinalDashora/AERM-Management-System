@@ -172,6 +172,98 @@ class GoogleDriveUploader(
         }
     }
 
+    data class PreparedChunkedAttachment(
+        val fileName: String,
+        val mimeType: String,
+        val sizeBytes: Long,
+        val base64Chunks: List<String>
+    )
+
+    /**
+     * Prepares a Meeting MOM attachment without the 700 KB single-document restriction.
+     * Splits raw bytes into 512 KB chunks (~682 KB Base64 each) so each Firestore document
+     * remains safely within Firestore's 1 MiB per-document ceiling.
+     */
+    suspend fun prepareChunkedMomAttachment(uri: Uri): Result<PreparedChunkedAttachment> = withContext(Dispatchers.IO) {
+        try {
+            val meta = extractDocumentMeta(uri)
+            val resolver = context.contentResolver
+            val maxTotalBytes = 25 * 1024 * 1024 // 25 MB safety ceiling against device OOM
+            val chunkSizeBytes = 512 * 1024 // 512 KB raw -> ~682 KB base64 per Firestore doc
+
+            val chunks = mutableListOf<String>()
+            var totalBytes = 0L
+            val stream = resolver.openInputStream(uri)
+                ?: return@withContext Result.failure(IllegalStateException("Could not open selected MOM file."))
+
+            stream.use { input ->
+                val chunkOut = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read == -1) break
+                    totalBytes += read
+                    if (totalBytes > maxTotalBytes) {
+                        return@withContext Result.failure(
+                            IllegalStateException("MOM file is too large for mobile memory (max 25 MB).")
+                        )
+                    }
+                    var offset = 0
+                    while (offset < read) {
+                        val remainingInChunk = chunkSizeBytes - chunkOut.size()
+                        val toWrite = minOf(remainingInChunk, read - offset)
+                        chunkOut.write(buf, offset, toWrite)
+                        offset += toWrite
+                        if (chunkOut.size() >= chunkSizeBytes) {
+                            chunks.add(Base64.encodeToString(chunkOut.toByteArray(), Base64.NO_WRAP))
+                            chunkOut.reset()
+                        }
+                    }
+                }
+                if (chunkOut.size() > 0) {
+                    chunks.add(Base64.encodeToString(chunkOut.toByteArray(), Base64.NO_WRAP))
+                }
+            }
+
+            if (chunks.isEmpty() || totalBytes <= 0L) {
+                return@withContext Result.failure(IllegalStateException("Selected MOM file is empty."))
+            }
+
+            Result.success(
+                PreparedChunkedAttachment(
+                    fileName = meta.fileName,
+                    mimeType = meta.mimeType,
+                    sizeBytes = totalBytes,
+                    base64Chunks = chunks
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Failed to read MOM file.", e))
+        }
+    }
+
+    suspend fun writeChunkedAttachmentToCache(
+        postId: String,
+        fileName: String,
+        base64Chunks: List<String>
+    ): Result<File> = withContext(Dispatchers.IO) {
+        try {
+            val dir = File(context.cacheDir, "attachments").apply { mkdirs() }
+            val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "mom_document.bin" }
+            val target = File(dir, "${postId.take(12)}_$safeName")
+            target.outputStream().use { out ->
+                base64Chunks.forEach { chunk ->
+                    if (chunk.isNotBlank()) {
+                        out.write(Base64.decode(chunk, Base64.DEFAULT))
+                    }
+                }
+            }
+            Result.success(target)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     private fun readBoundedBytes(stream: java.io.InputStream?, maxBytes: Int): ByteArray? {
         if (stream == null) return null
         return stream.use { input ->

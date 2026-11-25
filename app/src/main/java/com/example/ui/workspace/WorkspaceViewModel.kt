@@ -153,6 +153,15 @@ class WorkspaceViewModel(
     private val _pendingFeedSubTab = MutableStateFlow<FeedSubTab?>(null)
     val pendingFeedSubTab: StateFlow<FeedSubTab?> = _pendingFeedSubTab.asStateFlow()
 
+    private val _pendingOpenLeaveId = MutableStateFlow<String?>(null)
+    val pendingOpenLeaveId: StateFlow<String?> = _pendingOpenLeaveId.asStateFlow()
+
+    private val _leaveRefreshTrigger = MutableStateFlow(0)
+    private val _directlyFetchedLeave = MutableStateFlow<LeaveRequest?>(null)
+
+    private val _leaveNavigationNotice = MutableStateFlow<String?>(null)
+    val leaveNavigationNotice: StateFlow<String?> = _leaveNavigationNotice.asStateFlow()
+
     private val _pendingAdminFocus = MutableStateFlow<String?>(null)
     val pendingAdminFocus: StateFlow<String?> = _pendingAdminFocus.asStateFlow()
 
@@ -242,9 +251,12 @@ class WorkspaceViewModel(
 
     val isAdminOrOwner: StateFlow<Boolean> = combine(
         isGlobalOwner,
-        myMembership
-    ) { isOwner, membership ->
-        isOwner || membership?.isAdminOrOwner() == true
+        myMembership,
+        workspaceMeta
+    ) { isOwner, membership, meta ->
+        isOwner ||
+            membership?.isAdminOrOwner() == true ||
+            (currentUserId.isNotBlank() && meta?.adminUids?.contains(currentUserId) == true)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val memberSlots: StateFlow<List<MemberSlot>> = combine(
@@ -403,19 +415,35 @@ class WorkspaceViewModel(
     val leaveRequestsUiState: StateFlow<UiState<List<LeaveRequest>>> = combine(
         _activeWorkspaceId,
         myMembership,
-        isGlobalOwner
-    ) { ws, membership, isOwner ->
-        Triple(ws, membership, isOwner)
-    }.flatMapLatest { (ws, membership, isOwner) ->
-        if (membership == null && !isOwner) {
+        isAdminOrOwner,
+        _leaveRefreshTrigger
+    ) { ws, membership, adminOrOwner, refreshTick ->
+        QuadrupleLeaveKey(ws, membership, adminOrOwner, refreshTick)
+    }.flatMapLatest { (ws, membership, adminOrOwner, _) ->
+        if (membership == null && !adminOrOwner) {
             flowOf(UiState.Loading)
         } else {
-            val isAdminOrOwner = isOwner || membership?.isAdminOrOwner() == true
-            repository.observeLeaveRequests(
-                workspaceId = ws.id,
-                viewerUid = currentUserId,
-                isAdminOrOwner = isAdminOrOwner
-            ).asUiState("leaveRequests")
+            combine(
+                repository.observeLeaveRequests(
+                    workspaceId = ws.id,
+                    viewerUid = currentUserId,
+                    isAdminOrOwner = adminOrOwner
+                ).asUiState("leaveRequests"),
+                _directlyFetchedLeave
+            ) { state, directLeave ->
+                if (directLeave != null && state is UiState.Success && state.data.none { it.id == directLeave.id }) {
+                    val merged = (listOf(directLeave) + state.data)
+                        .distinctBy { it.id }
+                        .sortedWith(
+                            compareBy<LeaveRequest> { if (it.statusEnum() == LeaveRequestStatus.PENDING) 0 else 1 }
+                                .thenByDescending { it.startDateKey }
+                                .thenByDescending { it.createdAt ?: com.google.firebase.Timestamp(0, 0) }
+                        )
+                    UiState.Success(merged)
+                } else {
+                    state
+                }
+            }
         }
     }
         .stateIn(viewModelScope, SharingStarted.Eagerly, UiState.Loading)
@@ -668,6 +696,15 @@ class WorkspaceViewModel(
     fun consumePendingFeedNavigation() {
         _pendingFeedSubTab.value = null
         _pendingOpenAnnouncementId.value = null
+        _pendingOpenLeaveId.value = null
+    }
+
+    fun dismissLeaveNavigationNotice() {
+        _leaveNavigationNotice.value = null
+    }
+
+    fun refreshLeaveRequests() {
+        _leaveRefreshTrigger.value += 1
     }
 
     fun consumePendingAdminFocus() {
@@ -736,6 +773,21 @@ class WorkspaceViewModel(
             }
             "leave_request" -> {
                 _pendingFeedSubTab.value = FeedSubTab.ATTENDANCE
+                _pendingOpenLeaveId.value = refId.ifEmpty { null }
+                _leaveNavigationNotice.value = null
+                _leaveRefreshTrigger.value += 1
+                if (refId.isNotEmpty()) {
+                    val wsId = _activeWorkspaceId.value.id
+                    viewModelScope.launch {
+                        val res = repository.getLeaveRequestById(wsId, refId)
+                        val fetched = res.getOrNull()
+                        if (fetched != null) {
+                            _directlyFetchedLeave.value = fetched
+                        } else if (res.isSuccess) {
+                            _leaveNavigationNotice.value = "This leave request was already withdrawn or removed by the applicant."
+                        }
+                    }
+                }
                 onNavigateTab(WorkspaceTab.FEED)
             }
             "system" -> onNavigateTab(WorkspaceTab.HOME)
@@ -1562,12 +1614,12 @@ class WorkspaceViewModel(
             var fileName = ""
             var mimeType = ""
             var sizeBytes = 0L
-            var dataBase64 = ""
+            var dataChunks: List<String> = emptyList()
             if (momFileUri != null) {
-                val preparedRes = driveUploader.prepareInlineAttachment(momFileUri)
+                val preparedRes = driveUploader.prepareChunkedMomAttachment(momFileUri)
                 if (preparedRes.isFailure) {
                     val err = preparedRes.exceptionOrNull()?.localizedMessage
-                        ?: "Could not attach MOM file (max 700 KB)."
+                        ?: "Could not attach selected MOM file."
                     postBanner(err, isError = true)
                     onComplete(err)
                     return@launch
@@ -1576,7 +1628,7 @@ class WorkspaceViewModel(
                 fileName = prepared.fileName
                 mimeType = prepared.mimeType
                 sizeBytes = prepared.sizeBytes
-                dataBase64 = prepared.base64
+                dataChunks = prepared.base64Chunks
             }
             val res = repository.submitMeetingMomAndComplete(
                 workspaceId = ws.id,
@@ -1585,7 +1637,7 @@ class WorkspaceViewModel(
                 momFileName = fileName,
                 momMimeType = mimeType,
                 momSizeBytes = sizeBytes,
-                momBase64 = dataBase64,
+                momBase64Chunks = dataChunks,
                 submittedByName = actorName
             )
             if (res.isSuccess) {
@@ -1603,17 +1655,17 @@ class WorkspaceViewModel(
         viewModelScope.launch {
             val res = repository.getMeetingMomAttachment(meeting.workspaceId, meeting.id)
             val attachment = res.getOrNull()
-            if (attachment == null || attachment.dataBase64.isBlank()) {
+            if (attachment == null || attachment.base64Chunks.isEmpty()) {
                 postBanner(
                     res.exceptionOrNull()?.localizedMessage ?: "MOM attachment is unavailable.",
                     isError = true
                 )
                 return@launch
             }
-            val fileRes = driveUploader.writeAttachmentToCache(
+            val fileRes = driveUploader.writeChunkedAttachmentToCache(
                 "mom_${meeting.id}",
                 attachment.fileName.ifBlank { meeting.momFileName },
-                attachment.dataBase64
+                attachment.base64Chunks
             )
             if (fileRes.isSuccess) {
                 onReadyToOpen(fileRes.getOrThrow(), attachment.mimeType.ifBlank { meeting.momMimeType })
@@ -2167,6 +2219,7 @@ class WorkspaceViewModel(
                 reviewerName = reviewerName
             )
             if (res.isSuccess) {
+                if (_directlyFetchedLeave.value?.id == request.id) _directlyFetchedLeave.value = null
                 postBanner(
                     if (approve) "Approved leave for ${request.displayName} (${request.dateRangeLabel()})."
                     else "Declined leave request for ${request.displayName}."
@@ -2182,6 +2235,7 @@ class WorkspaceViewModel(
         viewModelScope.launch {
             val res = repository.cancelLeaveRequest(ws.id, requestId)
             if (res.isSuccess) {
+                if (_directlyFetchedLeave.value?.id == requestId) _directlyFetchedLeave.value = null
                 postBanner("Leave request removed.")
             } else {
                 postBanner(res.exceptionOrNull()?.localizedMessage ?: "Could not remove leave request.", isError = true)
@@ -2204,6 +2258,7 @@ class WorkspaceViewModel(
                 cancellerName = actorName
             )
             if (res.isSuccess) {
+                if (_directlyFetchedLeave.value?.id == request.id) _directlyFetchedLeave.value = null
                 postBanner("Cancelled approved leave for ${request.displayName}.")
             } else {
                 postBanner(res.exceptionOrNull()?.localizedMessage ?: "Could not cancel approved leave.", isError = true)
@@ -2986,6 +3041,13 @@ class WorkspaceViewModel(
         generateSequence(error) { it.cause }
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()
+
+    private data class QuadrupleLeaveKey(
+        val ws: WorkspaceId,
+        val membership: WorkspaceMembership?,
+        val isAdminOrOwner: Boolean,
+        val refreshTick: Int
+    )
 
     private companion object {
         const val TAG = "WorkspaceVM"

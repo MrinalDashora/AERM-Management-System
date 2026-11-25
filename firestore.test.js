@@ -2485,6 +2485,53 @@ test("Operations Upgrade: Priority Tasks, Meeting MOM & Soft-Delete, Leave Cance
       updatedAt: pastTs(),
     })
   );
+
+  // 5. Large multi-chunk MOM file (>700 KB) + chunk_1 write/read & outsider denial
+  await assertSucceeds(
+    meetRef.collection("mom").doc("file").set({
+      workspaceId: "aerm_main",
+      postId: "meet_mom_1",
+      authorUid: INV_HEAD_UID,
+      fileName: "full_board_mom.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 2500000,
+      dataBase64: "JVBERi0xLjQK",
+      chunkCount: 2,
+      chunkIndex: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    meetRef.collection("mom").doc("chunk_1").set({
+      workspaceId: "aerm_main",
+      postId: "meet_mom_1",
+      authorUid: INV_HEAD_UID,
+      fileName: "full_board_mom.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 2500000,
+      dataBase64: "Q0hVTksx",
+      chunkCount: 2,
+      chunkIndex: 1,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    meetRef.update({
+      momFileName: "full_board_mom.pdf",
+      momSizeBytes: 2500000,
+      updatedAt: pastTs(),
+    })
+  );
+  await assertSucceeds(
+    invMemberDb.collection("workspaces").doc("aerm_main").collection("meetings").doc("meet_mom_1")
+      .collection("mom").doc("chunk_1").get()
+  );
+  await assertFails(
+    mediaDb.collection("workspaces").doc("aerm_main").collection("meetings").doc("meet_mom_1")
+      .collection("mom").doc("chunk_1").get()
+  );
 });
 
 

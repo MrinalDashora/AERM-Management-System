@@ -43,8 +43,10 @@ enum class MemberRole(val key: String, val label: String) {
     fun isOrgWide(): Boolean = this == OWNER || this == ADMIN || this == CORE
 
     companion object {
-        fun fromKey(key: String): MemberRole =
-            entries.firstOrNull { it.key == key } ?: MEMBER
+        fun fromKey(key: String): MemberRole {
+            val clean = key.trim().lowercase()
+            return entries.firstOrNull { it.key == clean } ?: MEMBER
+        }
 
         fun highestOf(roles: Collection<MemberRole>): MemberRole =
             roles.minByOrNull { it.hierarchyRank() } ?: MEMBER
@@ -92,8 +94,10 @@ enum class LeaveRequestStatus(val key: String, val label: String) {
     CANCELLED("cancelled", "Cancelled");
 
     companion object {
-        fun fromKey(key: String): LeaveRequestStatus =
-            entries.firstOrNull { it.key == key } ?: PENDING
+        fun fromKey(key: String): LeaveRequestStatus {
+            val clean = key.trim().lowercase()
+            return entries.firstOrNull { it.key == clean } ?: PENDING
+        }
     }
 }
 
@@ -272,8 +276,8 @@ data class WorkspaceMembership(
         return ids.map { roleInTeam(it, ownerUid) }.distinct().size > 1
     }
 
-    fun isAdminOrOwner(): Boolean = role == MemberRole.OWNER.key || role == MemberRole.ADMIN.key
-    fun isCore(): Boolean = role == MemberRole.CORE.key
+    fun isAdminOrOwner(): Boolean = roleEnum() == MemberRole.OWNER || roleEnum() == MemberRole.ADMIN
+    fun isCore(): Boolean = roleEnum() == MemberRole.CORE
 
     fun headTeamIds(): List<String> =
         if (isAdminOrOwner() || isCore()) emptyList()
