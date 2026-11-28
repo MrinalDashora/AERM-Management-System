@@ -181,14 +181,29 @@ private fun AermRootApp() {
 
         // Launch-time OTA mandatory update check (applies even before passcode unlock)
         var launchMandatoryUpdate by remember(uid) { mutableStateOf<MandatoryUpdateInfo?>(null) }
+        var launchCanAdminBypass by remember(uid) { mutableStateOf(false) }
+        var launchOtaBypassed by remember(uid) { mutableStateOf(false) }
         LaunchedEffect(uid) {
             val sysCfg = repository.getSystemConfig().getOrNull()
-            launchMandatoryUpdate = OtaUpdateManager.checkForMandatoryUpdate(sysCfg)
+            val updateInfo = OtaUpdateManager.checkForMandatoryUpdate(sysCfg)
+            launchMandatoryUpdate = updateInfo
+            if (updateInfo != null) {
+                val isOwnerUser = sysCfg?.ownerUid == uid ||
+                    sysCfg?.ownerEmail.equals(email, ignoreCase = true) ||
+                    email.equals(BuildConfig.OWNER_EMAIL.trim(), ignoreCase = true)
+                val membership = repository.getMyWorkspaceMembership(WorkspaceId.AERM_MAIN.id, uid).getOrNull()
+                launchCanAdminBypass = isOwnerUser || (membership?.isAdminOrOwner() == true)
+            }
         }
 
-        if (launchMandatoryUpdate != null) {
+        if (launchMandatoryUpdate != null && !launchOtaBypassed) {
             AermTheme {
-                MandatoryUpdateOverlay(info = launchMandatoryUpdate!!)
+                MandatoryUpdateOverlay(
+                    info = launchMandatoryUpdate!!,
+                    onAdminBypass = if (launchCanAdminBypass) {
+                        { launchOtaBypassed = true }
+                    } else null
+                )
             }
             return@Crossfade
         }

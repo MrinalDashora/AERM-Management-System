@@ -1,6 +1,7 @@
 package com.example.ui.admin
 
 import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -75,9 +76,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.ui.text.input.KeyboardType
@@ -1964,7 +1967,7 @@ fun AdminConsoleScreen(
             }
 
             // -----------------------------------------------------------------
-            // TAB 4 (Admin) OR Tech Team Head -> SYSTEM & MAINTENANCE
+            // TAB 4 (Admin) OR Tech Team -> SYSTEM & MAINTENANCE
             // -----------------------------------------------------------------
             if ((isAdmin && selectedAdminSubTab == AdminConsoleSubTab.SYSTEM) || (!isAdmin && canControlMaintenance)) {
                 if (isOwner || canControlMaintenance) {
@@ -1998,7 +2001,7 @@ fun AdminConsoleScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            "Authorized for Owner, Tech Admin & Tech Team Head",
+                                            "Authorized for Tech Team & Owner only",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -2041,7 +2044,7 @@ fun AdminConsoleScreen(
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text("Maintenance Mode Restricted", style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    "Only the Organization Owner, Tech Admin, or Tech Team Head can toggle Maintenance Mode.",
+                                    "Only Tech Team members (and the Organization Owner) can toggle Maintenance Mode.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -2050,8 +2053,8 @@ fun AdminConsoleScreen(
                     }
                 }
 
-                // Self-Hosted OTA Release & Mandatory Update Publisher (Owner, Admins & Tech Team Head)
-                if (isOwner || isAdmin || canControlMaintenance) {
+                // Self-Hosted OTA Release & Mandatory Update Publisher (STRICTLY Owner & Admins ONLY)
+                if (isOwner || isAdmin) {
                     Card(
                         shape = MaterialTheme.shapes.large,
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -2086,6 +2089,22 @@ fun AdminConsoleScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            OutlinedButton(
+                                onClick = {
+                                    otaLatestVersionNameInput = BuildConfig.VERSION_NAME
+                                    otaLatestVersionCodeInput = BuildConfig.VERSION_CODE.toString()
+                                    otaMinSupportedCodeInput = BuildConfig.VERSION_CODE.toString()
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(44.dp)
+                                    .testTag("ota_fill_installed_version_button")
+                            ) {
+                                Text(
+                                    text = "Use Installed Build: v${BuildConfig.VERSION_NAME} (Code ${BuildConfig.VERSION_CODE})",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
                             OutlinedTextField(
                                 value = otaManifestUrlInput,
                                 onValueChange = { otaManifestUrlInput = it },
@@ -2102,7 +2121,7 @@ fun AdminConsoleScreen(
                                     value = otaLatestVersionNameInput,
                                     onValueChange = { otaLatestVersionNameInput = it },
                                     label = { Text("Latest Version") },
-                                    placeholder = { Text("1.1.0") },
+                                    placeholder = { Text(BuildConfig.VERSION_NAME) },
                                     singleLine = true,
                                     modifier = Modifier.weight(1f).testTag("ota_version_name_input")
                                 )
@@ -2123,6 +2142,37 @@ fun AdminConsoleScreen(
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 modifier = Modifier.fillMaxWidth().testTag("ota_min_supported_input")
                             )
+                            val enteredLatestCode = otaLatestVersionCodeInput.toLongOrNull() ?: 0L
+                            val enteredMinCode = otaMinSupportedCodeInput.toLongOrNull() ?: 0L
+                            val wouldGateCurrentDevice =
+                                enteredMinCode > BuildConfig.VERSION_CODE ||
+                                    (otaMandatorySwitch && enteredLatestCode > BuildConfig.VERSION_CODE)
+                            if (wouldGateCurrentDevice) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                                    shape = MaterialTheme.shapes.medium,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.WarningAmber,
+                                            contentDescription = "Version warning",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text(
+                                            text = "Heads up: Code ${maxOf(enteredLatestCode, enteredMinCode)} is higher than this device's build (Code ${BuildConfig.VERSION_CODE}). Only publish this after building & uploading an APK with Code >= ${maxOf(enteredLatestCode, enteredMinCode)}, otherwise members on older builds will be locked until they install it.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -2178,6 +2228,49 @@ fun AdminConsoleScreen(
                                     val ownerE = systemConfig?.ownerEmail?.trim()?.lowercase().orEmpty()
                                     if (ownerE.contains("@")) add(ownerE)
                                 }.size
+                            }
+                            Surface(
+                                color = if (viewModel.isSmtpConfigured) {
+                                    aermColors.success.copy(alpha = 0.12f)
+                                } else {
+                                    aermColors.warning.copy(alpha = 0.14f)
+                                },
+                                shape = MaterialTheme.shapes.medium,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (viewModel.isSmtpConfigured) {
+                                        aermColors.success.copy(alpha = 0.35f)
+                                    } else {
+                                        aermColors.warning.copy(alpha = 0.45f)
+                                    }
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Icon(
+                                        imageVector = if (viewModel.isSmtpConfigured) {
+                                            Icons.Outlined.CheckCircle
+                                        } else {
+                                            Icons.Outlined.WarningAmber
+                                        },
+                                        contentDescription = "SMTP status",
+                                        tint = if (viewModel.isSmtpConfigured) aermColors.success else aermColors.warning,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = if (viewModel.isSmtpConfigured) {
+                                            "Auto-SMTP Active (${viewModel.configuredSmtpEmail}). Publishing automatically emails all $memberEmailCount members."
+                                        } else {
+                                            "Auto-SMTP not configured in this APK. Add SMTP_EMAIL & SMTP_APP_PASSWORD in GitHub Secrets and rebuild for automatic background mail — or use the 1-tap Gmail button below right now."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -2247,7 +2340,36 @@ fun AdminConsoleScreen(
                             ) {
                                 Icon(Icons.Outlined.Email, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
-                                Text("Send Update Email Now ($memberEmailCount)")
+                                Text("Send Auto-SMTP Email Now ($memberEmailCount)")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val (recipients, subject, body) = viewModel.buildOtaUpdateEmailDraft(
+                                        latestVersionName = otaLatestVersionNameInput,
+                                        latestVersionCode = otaLatestVersionCodeInput.toLongOrNull() ?: 0L,
+                                        apkDownloadUrl = otaApkDownloadUrlInput,
+                                        releaseNotes = otaReleaseNotesInput
+                                    )
+                                    val emailIntent = Intent(Intent.ACTION_SENDTO).apply {
+                                        data = Uri.parse("mailto:")
+                                        putExtra(Intent.EXTRA_BCC, recipients.toTypedArray())
+                                        putExtra(Intent.EXTRA_SUBJECT, subject)
+                                        putExtra(Intent.EXTRA_TEXT, body)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent.createChooser(emailIntent, "Send Update Email to All Members")
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    }
+                                },
+                                enabled = otaApkDownloadUrlInput.isNotBlank() && memberEmailCount > 0,
+                                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("open_gmail_ota_fallback_button")
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Open in Gmail / Email App ($memberEmailCount)")
                             }
                             OutlinedButton(
                                 onClick = { viewModel.recheckForUpdates() },

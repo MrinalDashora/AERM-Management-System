@@ -245,8 +245,19 @@ fun AermAppShell(
         currentTab = WorkspaceTab.HOME
     }
 
-    if (mandatoryUpdateInfo != null) {
-        MandatoryUpdateOverlay(info = mandatoryUpdateInfo!!)
+    var otaBypassedForSession by rememberSaveable { mutableStateOf(false) }
+    val canBypassOta = isOwner || (myMembership?.isAdminOrOwner() == true)
+
+    if (mandatoryUpdateInfo != null && !otaBypassedForSession) {
+        MandatoryUpdateOverlay(
+            info = mandatoryUpdateInfo!!,
+            onAdminBypass = if (canBypassOta) {
+                {
+                    otaBypassedForSession = true
+                    currentTab = WorkspaceTab.ADMIN
+                }
+            } else null
+        )
         return
     }
 

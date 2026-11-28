@@ -22,15 +22,16 @@ sealed interface SmtpDeliveryResult {
 
 class SmtpMailer {
     fun isConfigured(): Boolean {
-        val host = BuildConfig.SMTP_HOST.trim()
         val email = BuildConfig.SMTP_EMAIL.trim()
-        val pass = BuildConfig.SMTP_APP_PASSWORD.trim()
-        return host.isNotBlank() &&
-            email.isNotBlank() &&
+        val pass = BuildConfig.SMTP_APP_PASSWORD.replace("\\s+".toRegex(), "")
+        return email.isNotBlank() &&
+            email.contains("@") &&
             !email.equals("your-org-smtp@gmail.com", ignoreCase = true) &&
             pass.isNotBlank() &&
             !pass.equals("YOUR_SMTP_APP_PASSWORD", ignoreCase = true)
     }
+
+    fun configuredSenderEmail(): String = BuildConfig.SMTP_EMAIL.trim()
 
     suspend fun sendEmail(
         recipients: List<String>,
@@ -39,7 +40,7 @@ class SmtpMailer {
     ): SmtpDeliveryResult = withContext(Dispatchers.IO) {
         if (!isConfigured()) {
             return@withContext SmtpDeliveryResult.Unconfigured(
-                "SMTP credentials are not configured in AI Studio Secrets. Saved preview to Outbox."
+                "SMTP credentials are not configured in this APK build. Add SMTP_EMAIL & SMTP_APP_PASSWORD in GitHub Secrets and rebuild."
             )
         }
         val cleanRecipients = recipients.map { it.trim() }.filter { it.contains("@") }.distinct()
@@ -47,10 +48,10 @@ class SmtpMailer {
             return@withContext SmtpDeliveryResult.Failed("No valid recipient email addresses.")
         }
 
-        val host = BuildConfig.SMTP_HOST.trim()
+        val host = BuildConfig.SMTP_HOST.trim().ifBlank { "smtp.gmail.com" }
         val port = BuildConfig.SMTP_PORT.trim().toIntOrNull() ?: 465
         val username = BuildConfig.SMTP_EMAIL.trim()
-        val password = BuildConfig.SMTP_APP_PASSWORD.trim()
+        val password = BuildConfig.SMTP_APP_PASSWORD.replace("\\s+".toRegex(), "")
 
         var socket: Socket? = null
         try {
@@ -108,9 +109,15 @@ class SmtpMailer {
             val safeBody = body.replace("\r\n", "\n").replace("\n", "\r\n")
                 .lines().joinToString("\r\n") { line -> if (line.startsWith(".")) ".$line" else line }
 
+            val displayedTo = if (cleanRecipients.size == 1) {
+                cleanRecipients.first()
+            } else {
+                "AERM Team <$username>"
+            }
+
             val mimeMessage = buildString {
                 append("From: AERM Workspace <$username>\r\n")
-                append("To: ${cleanRecipients.joinToString(", ")}\r\n")
+                append("To: $displayedTo\r\n")
                 append("Subject: $subject\r\n")
                 append("MIME-Version: 1.0\r\n")
                 append("Content-Type: text/plain; charset=UTF-8\r\n")

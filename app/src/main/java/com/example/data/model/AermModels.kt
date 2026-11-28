@@ -326,8 +326,7 @@ data class WorkspaceMembership(
         }
     }
 
-    fun isTechAdmin(): Boolean {
-        if (!isAdminOrOwner()) return false
+    fun isTechTeamMember(): Boolean {
         if (isTechMember) return true
         if (teamId.trim().lowercase().contains("tech") || teamName.trim().lowercase().contains("tech")) return true
         return teamPairs().any { (tid, tname) ->
@@ -335,7 +334,9 @@ data class WorkspaceMembership(
         }
     }
 
-    fun canManageOtaReleases(): Boolean = isAdminOrOwner() || isTechTeamHead()
+    fun isTechAdmin(): Boolean = isAdminOrOwner() && isTechTeamMember()
+
+    fun canManageOtaReleases(): Boolean = isAdminOrOwner()
 
     fun isLeader(): Boolean =
         !isAdminOrOwner() && !isCore() && (leaderTeamIds().isNotEmpty() || (allTeamIds().isEmpty() && role == MemberRole.LEADER.key))

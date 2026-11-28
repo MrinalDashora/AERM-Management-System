@@ -359,11 +359,12 @@ class AermRepository(
                 .toObject(WorkspaceMembership::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
             val callerEmail = currentAuthEmail(callerMembership?.email)
             val isOwner = isOwnerIdentity(callerUid, ownerUid, callerMembership?.role, callerEmail)
-            val isTechHead = callerMembership?.isTechTeamHead() == true
-            val isTechAdmin = callerMembership?.isTechAdmin() == true
-            if (!isOwner && !isTechHead && !isTechAdmin) {
+            val listedInTechUids = (sysSnap.get("techMemberUids") as? List<*>)
+                ?.any { it?.toString() == callerUid } == true
+            val isTechPersonnel = listedInTechUids || callerMembership?.isTechTeamMember() == true
+            if (!isOwner && !isTechPersonnel) {
                 return Result.failure(
-                    IllegalStateException("Access denied: Only the Organization Owner, Tech Admin, or Tech Team Head can activate Maintenance Mode.")
+                    IllegalStateException("Access denied: Only Tech Team members (and Owner) can toggle Maintenance Mode.")
                 )
             }
             db.document(path).update(
@@ -405,10 +406,10 @@ class AermRepository(
                 .toObject(WorkspaceMembership::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
             val callerEmail = currentAuthEmail(callerMembership?.email)
             val isOwner = isOwnerIdentity(callerUid, ownerUid, callerMembership?.role, callerEmail)
-            val canPublishOta = isOwner || callerMembership?.canManageOtaReleases() == true
+            val canPublishOta = isOwner || callerMembership?.isAdminOrOwner() == true
             if (!canPublishOta) {
                 return Result.failure(
-                    IllegalStateException("Access denied: Only the Organization Owner, Admins, and Tech Team Head can manage OTA releases.")
+                    IllegalStateException("Access denied: Only the Organization Owner and Admins can manage OTA app updates.")
                 )
             }
             db.document(path).update(

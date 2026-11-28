@@ -124,6 +124,9 @@ class WorkspaceViewModel(
     val isSmtpConfigured: Boolean
         get() = smtpMailer.isConfigured()
 
+    val configuredSmtpEmail: String
+        get() = smtpMailer.configuredSenderEmail()
+
     private val _banner = MutableStateFlow<BannerMessage?>(null)
     val banner: StateFlow<BannerMessage?> = _banner.asStateFlow()
 
@@ -233,16 +236,17 @@ class WorkspaceViewModel(
 
     val canControlMaintenanceMode: StateFlow<Boolean> = combine(
         isGlobalOwner,
+        isTechMember,
         myMembership
-    ) { isOwner, membership ->
-        isOwner || membership?.isTechTeamHead() == true || membership?.isTechAdmin() == true
+    ) { isOwner, techListed, membership ->
+        isOwner || techListed || membership?.isTechTeamMember() == true
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val canManageOtaReleases: StateFlow<Boolean> = combine(
         isGlobalOwner,
         myMembership
     ) { isOwner, membership ->
-        isOwner || membership?.canManageOtaReleases() == true
+        isOwner || membership?.isAdminOrOwner() == true
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val workspaceMeta: StateFlow<WorkspaceMeta?> = combine(
@@ -2428,8 +2432,8 @@ class WorkspaceViewModel(
     }
 
     fun toggleMaintenanceMode(enabled: Boolean, message: String) {
-        if (!hasOwnerAccess() && myMembership.value?.isTechTeamHead() != true && myMembership.value?.isTechAdmin() != true) {
-            postBanner("Access denied: Only the Organization Owner, Tech Admin, or Tech Team Head can toggle Maintenance Mode.", isError = true)
+        if (!hasOwnerAccess() && !canControlMaintenanceMode.value) {
+            postBanner("Access denied: Only Tech Team members (and Owner) can toggle Maintenance Mode.", isError = true)
             return
         }
         viewModelScope.launch {
@@ -2440,7 +2444,7 @@ class WorkspaceViewModel(
             if (res.isSuccess) {
                 postBanner(if (enabled) "Maintenance Mode ENABLED." else "Maintenance Mode DISABLED.")
             } else {
-                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Only the Owner, Tech Admin, or Tech Team Head can toggle Maintenance Mode.", isError = true)
+                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Only Tech Team members (and Owner) can toggle Maintenance Mode.", isError = true)
             }
         }
     }
@@ -2456,8 +2460,8 @@ class WorkspaceViewModel(
         apkSha256: String,
         sendUpdateEmail: Boolean = true
     ) {
-        if (!hasOwnerAccess() && myMembership.value?.canManageOtaReleases() != true) {
-            postBanner("Access denied: Only Owner, Admins, and Tech Team Head can publish OTA updates.", isError = true)
+        if (!hasOwnerAccess() && myMembership.value?.isAdminOrOwner() != true) {
+            postBanner("Access denied: Only Owner and Admins can publish OTA app updates.", isError = true)
             return
         }
         if (_isPublishingOta.value) return
@@ -2519,8 +2523,8 @@ class WorkspaceViewModel(
         apkDownloadUrl: String,
         releaseNotes: String
     ) {
-        if (!hasOwnerAccess() && myMembership.value?.canManageOtaReleases() != true) {
-            postBanner("Access denied: Only Owner, Admins, and Tech Team Head can send update emails.", isError = true)
+        if (!hasOwnerAccess() && myMembership.value?.isAdminOrOwner() != true) {
+            postBanner("Access denied: Only Owner and Admins can send update emails.", isError = true)
             return
         }
         val cleanUrl = apkDownloadUrl.trim()
@@ -2549,13 +2553,12 @@ class WorkspaceViewModel(
         }
     }
 
-    private suspend fun dispatchOtaUpdateEmails(
-        versionLabel: String,
-        versionCode: Long,
+    fun buildOtaUpdateEmailDraft(
+        latestVersionName: String,
+        latestVersionCode: Long,
         apkDownloadUrl: String,
         releaseNotes: String
-    ): String {
-        val ws = _activeWorkspaceId.value
+    ): Triple<List<String>, String, String> {
         val actorName = myMembership.value?.displayName?.takeIf { it.isNotBlank() }
             ?: userAccount.value?.displayName?.takeIf { it.isNotBlank() }
             ?: "AERM Admin"
@@ -2569,14 +2572,16 @@ class WorkspaceViewModel(
             if (ownerEmail.contains("@")) add(ownerEmail)
         }.distinctBy { it.lowercase() }
 
-        if (allEmails.isEmpty()) {
-            return "No member email addresses found."
-        }
+        val cleanVer = latestVersionName.trim().removePrefix("v").removePrefix("V")
+        val versionLabel = if (cleanVer.isNotBlank()) "v$cleanVer" else "v$latestVersionCode"
 
-        val normalizedUrl = if (apkDownloadUrl.startsWith("http://", true) || apkDownloadUrl.startsWith("https://", true)) {
-            apkDownloadUrl
+        val cleanUrl = apkDownloadUrl.trim()
+        val normalizedUrl = if (cleanUrl.startsWith("http://", true) || cleanUrl.startsWith("https://", true)) {
+            cleanUrl
+        } else if (cleanUrl.isNotBlank()) {
+            "https://$cleanUrl"
         } else {
-            "https://$apkDownloadUrl"
+            ""
         }
 
         val formattedNotes = releaseNotes
@@ -2590,7 +2595,7 @@ class WorkspaceViewModel(
         val body = """
             Hello AERM Team,
 
-            A new update for the AERM AMS app ($versionLabel, Build $versionCode) is now available.
+            A new update for the AERM AMS app ($versionLabel, Build $latestVersionCode) is now available.
             Please update the app right away to continue using AERM smoothly.
 
             Download & Update Link (Google Drive / APK):
@@ -2606,6 +2611,27 @@ class WorkspaceViewModel(
             Published by: $actorName
             AERM Management System
         """.trimIndent()
+
+        return Triple(allEmails, subject, body)
+    }
+
+    private suspend fun dispatchOtaUpdateEmails(
+        versionLabel: String,
+        versionCode: Long,
+        apkDownloadUrl: String,
+        releaseNotes: String
+    ): String {
+        val ws = _activeWorkspaceId.value
+        val (allEmails, subject, body) = buildOtaUpdateEmailDraft(
+            latestVersionName = versionLabel,
+            latestVersionCode = versionCode,
+            apkDownloadUrl = apkDownloadUrl,
+            releaseNotes = releaseNotes
+        )
+
+        if (allEmails.isEmpty()) {
+            return "No member email addresses found."
+        }
 
         var sentCount = 0
         var previewCount = 0

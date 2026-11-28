@@ -349,16 +349,23 @@ test("Maintenance mode toggled ONLY by Owner & Tech Team Head; Admin/Tech Member
     })
   );
 
-  // 3. Regular Tech Member (role='member', isTechMember=true) is DENIED
-  await assertFails(
+  // 3. Tech Team Member (isTechMember=true) CAN toggle Maintenance Mode, but CANNOT modify OTA app updates
+  await assertSucceeds(
     regularTechMemberDb.collection("systemConfig").doc("global").update({
       maintenanceMode: true,
-      maintenanceMessage: "Unauthorized regular tech toggle",
+      maintenanceMessage: "Tech team maintenance window",
+      updatedAt: ts,
+    })
+  );
+  await assertFails(
+    regularTechMemberDb.collection("systemConfig").doc("global").update({
+      latestVersionCode: 99,
+      mandatoryUpdate: true,
       updatedAt: ts,
     })
   );
 
-  // 4. Regular Admin (non-Owner) is DENIED
+  // 4. Non-Tech Admin (non-Owner) is DENIED Maintenance Mode
   await assertFails(
     adminDb.collection("systemConfig").doc("global").update({
       maintenanceMode: true,
@@ -367,7 +374,7 @@ test("Maintenance mode toggled ONLY by Owner & Tech Team Head; Admin/Tech Member
     })
   );
 
-  // 5. Non-Tech Team Head (Investigation) is DENIED
+  // 5. Non-Tech Team Head (Investigation) is DENIED Maintenance Mode AND OTA updates
   await assertFails(
     invHeadDb.collection("systemConfig").doc("global").update({
       maintenanceMode: true,
@@ -1979,11 +1986,19 @@ test("Per-Team Role Isolation: Team Head in Team A who is Member in Team B has Z
     })
   );
 
-  // 7. Maintenance Mode: Person A is Head of Investigation and ONLY a Member of Tech Team -> MUST FAIL!
+  // 7. OTA Updates: Person A (Team Head in Investigation, Member in Tech Team) CANNOT modify OTA app updates
   await assertFails(
     dualDb.collection("systemConfig").doc("global").update({
+      latestVersionCode: 10,
+      mandatoryUpdate: true,
+      updatedAt: pastTs(),
+    })
+  );
+  // Person A IS in Tech Team -> CAN toggle Maintenance Mode
+  await assertSucceeds(
+    dualDb.collection("systemConfig").doc("global").update({
       maintenanceMode: true,
-      maintenanceMessage: "Unauthorized toggle",
+      maintenanceMessage: "Tech team scheduled maintenance",
       updatedAt: pastTs(),
     })
   );
@@ -2464,24 +2479,30 @@ test("Operations Upgrade: Priority Tasks, Meeting MOM & Soft-Delete, Leave Cance
     })
   );
 
-  // 4. OTA Release Config on systemConfig/global: Owner, Tech Team Head & Admin allowed; non-tech Admin denied on maintenanceMode; non-tech Head denied on OTA
-  await assertSucceeds(
+  // 4. OTA Release Config on systemConfig/global: STRICTLY Owner & Admin ONLY; Tech Team Head denied on OTA; non-tech Admin denied on maintenanceMode; non-tech Head denied on both
+  await assertFails(
     techHeadDb.collection("systemConfig").doc("global").update({
       otaManifestUrl: "https://raw.githubusercontent.com/aerm/ams/main/version.json",
-      latestVersionName: "1.1.0",
-      latestVersionCode: 2,
-      minSupportedVersionCode: 2,
+      latestVersionName: "1.3",
+      latestVersionCode: 5,
+      minSupportedVersionCode: 5,
       mandatoryUpdate: true,
-      releaseNotes: "Mandatory MOM & Priority tasks",
-      apkDownloadUrl: "https://github.com/aerm/ams/releases/download/v1.1.0/ams.apk",
+      releaseNotes: "Unauthorized tech head OTA",
+      apkDownloadUrl: "https://github.com/aerm/ams/releases/download/v1.3/ams.apk",
       apkSha256: "abcdef1234567890",
       updatedAt: pastTs(),
     })
   );
   await assertSucceeds(
     adminDb.collection("systemConfig").doc("global").update({
-      latestVersionCode: 3,
+      otaManifestUrl: "https://raw.githubusercontent.com/aerm/ams/main/version.json",
+      latestVersionName: "1.3",
+      latestVersionCode: 5,
+      minSupportedVersionCode: 5,
       mandatoryUpdate: true,
+      releaseNotes: "Admin authorized OTA release",
+      apkDownloadUrl: "https://github.com/aerm/ams/releases/download/v1.3/ams.apk",
+      apkSha256: "abcdef1234567890",
       updatedAt: pastTs(),
     })
   );
@@ -2493,7 +2514,7 @@ test("Operations Upgrade: Priority Tasks, Meeting MOM & Soft-Delete, Leave Cance
   );
   await assertFails(
     headDb.collection("systemConfig").doc("global").update({
-      latestVersionCode: 4,
+      latestVersionCode: 6,
       mandatoryUpdate: true,
       updatedAt: pastTs(),
     })

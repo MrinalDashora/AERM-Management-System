@@ -59,14 +59,16 @@ jobs:
           SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
         run: |
           if [ -n "$SMTP_EMAIL" ] && [ -n "$SMTP_APP_PASSWORD" ]; then
+            CLEAN_SMTP_EMAIL=$(printf '%s' "$SMTP_EMAIL" | tr -d '[:space:]')
+            CLEAN_SMTP_PASS=$(printf '%s' "$SMTP_APP_PASSWORD" | tr -d '[:space:]')
             {
               echo "SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}"
               echo "SMTP_PORT=${SMTP_PORT:-465}"
-              echo "SMTP_EMAIL=${SMTP_EMAIL}"
-              echo "SMTP_APP_PASSWORD=${SMTP_APP_PASSWORD}"
+              echo "SMTP_EMAIL=${CLEAN_SMTP_EMAIL}"
+              echo "SMTP_APP_PASSWORD=${CLEAN_SMTP_PASS}"
               echo "OWNER_EMAIL=tanujkumar2405@gmail.com"
             } > .env
-            echo "SMTP .env configured for Release APK"
+            echo "SMTP .env configured for Release APK (${CLEAN_SMTP_EMAIL})"
           else
             echo "SMTP GitHub Secrets not set; skipping .env"
           fi
@@ -83,20 +85,22 @@ jobs:
         run: |
           VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
           VERSION_CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts)
+          BUILD_NUM="${GITHUB_RUN_NUMBER}"
           SRC_APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
-          OUT_APK="AERM-AMS-v${VERSION_NAME}.apk"
+          OUT_APK="AERM-AMS-v${VERSION_NAME}-code${VERSION_CODE}-b${BUILD_NUM}.apk"
           cp "$SRC_APK" "$OUT_APK"
           SHA256=$(sha256sum "$OUT_APK" | awk '{print $1}')
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
           echo "apk_file=${OUT_APK}" >> "$GITHUB_OUTPUT"
           echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
-          echo "Built ${OUT_APK} (Code ${VERSION_CODE}) SHA256=${SHA256}"
+          echo "Built ${OUT_APK} (Version ${VERSION_NAME}, Code ${VERSION_CODE}) SHA256=${SHA256}"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AERM-AMS-Release-APK
+          name: AERM-AMS-v${{ steps.pkg.outputs.version_name }}-code${{ steps.pkg.outputs.version_code }}
           path: ${{ steps.pkg.outputs.apk_file }}
           if-no-files-found: error
           retention-days: 30
@@ -104,13 +108,16 @@ jobs:
       - name: Publish Direct APK GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.pkg.outputs.version_name }}
-          name: AERM AMS v${{ steps.pkg.outputs.version_name }} (Code ${{ steps.pkg.outputs.version_code }})
+          tag_name: v${{ steps.pkg.outputs.version_name }}-code${{ steps.pkg.outputs.version_code }}-b${{ steps.pkg.outputs.build_num }}
+          name: AERM AMS v${{ steps.pkg.outputs.version_name }} (Code ${{ steps.pkg.outputs.version_code }} • Build #${{ steps.pkg.outputs.build_num }})
           make_latest: true
           body: |
-            Direct signed Release APK for AERM AMS v${{ steps.pkg.outputs.version_name }} (versionCode ${{ steps.pkg.outputs.version_code }}).
+            Direct signed Release APK for **AERM AMS v${{ steps.pkg.outputs.version_name }}** (`versionCode = ${{ steps.pkg.outputs.version_code }}`, Build #${{ steps.pkg.outputs.build_num }}).
 
-            **APK SHA-256:** `${{ steps.pkg.outputs.sha256 }}`
+            - **APK File:** `${{ steps.pkg.outputs.apk_file }}`
+            - **Admin Console → Latest Version:** `${{ steps.pkg.outputs.version_name }}`
+            - **Admin Console → Version Code:** `${{ steps.pkg.outputs.version_code }}`
+            - **APK SHA-256:** `${{ steps.pkg.outputs.sha256 }}`
           files: ${{ steps.pkg.outputs.apk_file }}
 
       - name: Cleanup Signing Files

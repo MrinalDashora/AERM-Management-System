@@ -78,7 +78,11 @@ object OtaUpdateManager {
                         appName = "AERM",
                         currentVersionName = currentName,
                         currentVersionCode = currentCode,
-                        latestVersionName = systemConfig.latestVersionName.ifBlank { "v${systemConfig.latestVersionCode}" },
+                        latestVersionName = systemConfig.latestVersionName
+                            .trim()
+                            .removePrefix("v")
+                            .removePrefix("V")
+                            .ifBlank { systemConfig.latestVersionCode.toString() },
                         latestVersionCode = systemConfig.latestVersionCode,
                         minSupportedVersionCode = systemConfig.minSupportedVersionCode,
                         isMandatory = true,
@@ -104,7 +108,11 @@ object OtaUpdateManager {
                             appName = manifest.appName.ifBlank { "AERM" },
                             currentVersionName = currentName,
                             currentVersionCode = currentCode,
-                            latestVersionName = manifest.latestVersion.ifBlank { "v${manifest.versionCode}" },
+                            latestVersionName = manifest.latestVersion
+                                .trim()
+                                .removePrefix("v")
+                                .removePrefix("V")
+                                .ifBlank { manifest.versionCode.toString() },
                             latestVersionCode = manifest.versionCode,
                             minSupportedVersionCode = manifest.minimumSupportedVersion,
                             isMandatory = true,

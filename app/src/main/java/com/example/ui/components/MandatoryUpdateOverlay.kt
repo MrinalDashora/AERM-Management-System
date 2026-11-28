@@ -35,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +63,7 @@ import com.example.ui.theme.LocalAermColors
 @Composable
 fun MandatoryUpdateOverlay(
     info: MandatoryUpdateInfo,
+    onAdminBypass: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -329,6 +331,24 @@ fun MandatoryUpdateOverlay(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
+
+                    if (onAdminBypass != null) {
+                        HorizontalDivider(color = aermColors.hairline)
+                        TextButton(
+                            onClick = onAdminBypass,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("admin_ota_bypass_button")
+                        ) {
+                            Text(
+                                text = "Admin / Owner Override: Enter App to Fix OTA",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
                 }
             }
         }

@@ -106,6 +106,25 @@ service cloud.firestore {
         );
     }
 
+    function isTechTeamPersonnel() {
+      let mPath = /databases/$(database)/documents/workspaces/aerm_main/memberships/$(request.auth.uid);
+      return isSignedIn() && (
+        isTechMember() ||
+        (exists(mPath) && (
+          ('isTechMember' in get(mPath).data && get(mPath).data.isTechMember == true) ||
+          isTechTeamLabel(get(mPath).data.teamId) ||
+          isTechTeamLabel(get(mPath).data.teamName) ||
+          ('teamIds' in get(mPath).data && get(mPath).data.teamIds is list && (
+            'tech' in get(mPath).data.teamIds ||
+            'tech_team' in get(mPath).data.teamIds ||
+            'technology' in get(mPath).data.teamIds ||
+            'technical' in get(mPath).data.teamIds ||
+            'technical_team' in get(mPath).data.teamIds
+          ))
+        ))
+      );
+    }
+
     function isTechAdmin() {
       let mPath = /databases/$(database)/documents/workspaces/aerm_main/memberships/$(request.auth.uid);
       return isSignedIn() &&
@@ -628,8 +647,8 @@ service cloud.firestore {
           (incoming().ownerUid == existing().ownerUid &&
             incoming().ownerEmail == existing().ownerEmail && (
               isGlobalOwner() ||
-              ((isTechTeamHead() || isTechAdmin()) &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'otaManifestUrl', 'latestVersionName', 'latestVersionCode', 'minSupportedVersionCode', 'mandatoryUpdate', 'releaseNotes', 'apkDownloadUrl', 'apkSha256', 'updatedAt'])) ||
+              (isTechTeamPersonnel() &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'updatedAt'])) ||
               (isWorkspaceAdminOrOwner('aerm_main') &&
                 incoming().diff(existing()).affectedKeys().hasOnly(['otaManifestUrl', 'latestVersionName', 'latestVersionCode', 'minSupportedVersionCode', 'mandatoryUpdate', 'releaseNotes', 'apkDownloadUrl', 'apkSha256', 'updatedAt']))
             ))
