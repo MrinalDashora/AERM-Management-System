@@ -326,6 +326,17 @@ data class WorkspaceMembership(
         }
     }
 
+    fun isTechAdmin(): Boolean {
+        if (!isAdminOrOwner()) return false
+        if (isTechMember) return true
+        if (teamId.trim().lowercase().contains("tech") || teamName.trim().lowercase().contains("tech")) return true
+        return teamPairs().any { (tid, tname) ->
+            tid.trim().lowercase().contains("tech") || tname.trim().lowercase().contains("tech")
+        }
+    }
+
+    fun canManageOtaReleases(): Boolean = isAdminOrOwner() || isTechTeamHead()
+
     fun isLeader(): Boolean =
         !isAdminOrOwner() && !isCore() && (leaderTeamIds().isNotEmpty() || (allTeamIds().isEmpty() && role == MemberRole.LEADER.key))
 

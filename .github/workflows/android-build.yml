@@ -7,6 +7,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -55,13 +58,40 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle :app:assembleRelease --stacktrace
 
-      - name: Upload APK
+      - name: Prepare Release APK & SHA-256
+        id: pkg
+        run: |
+          VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          VERSION_CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts)
+          SRC_APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          OUT_APK="AERM-AMS-v${VERSION_NAME}.apk"
+          cp "$SRC_APK" "$OUT_APK"
+          SHA256=$(sha256sum "$OUT_APK" | awk '{print $1}')
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "apk_file=${OUT_APK}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "Built ${OUT_APK} (Code ${VERSION_CODE}) SHA256=${SHA256}"
+
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AERM-AMS-Release-APK
-          path: app/build/outputs/apk/release/*.apk
+          path: ${{ steps.pkg.outputs.apk_file }}
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish Direct APK GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.pkg.outputs.version_name }}
+          name: AERM AMS v${{ steps.pkg.outputs.version_name }} (Code ${{ steps.pkg.outputs.version_code }})
+          make_latest: true
+          body: |
+            Direct signed Release APK for AERM AMS v${{ steps.pkg.outputs.version_name }} (versionCode ${{ steps.pkg.outputs.version_code }}).
+
+            **APK SHA-256:** `${{ steps.pkg.outputs.sha256 }}`
+          files: ${{ steps.pkg.outputs.apk_file }}
 
       - name: Cleanup Signing Files
         if: always()

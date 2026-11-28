@@ -229,7 +229,14 @@ class WorkspaceViewModel(
         isGlobalOwner,
         myMembership
     ) { isOwner, membership ->
-        isOwner || membership?.isTechTeamHead() == true
+        isOwner || membership?.isTechTeamHead() == true || membership?.isTechAdmin() == true
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val canManageOtaReleases: StateFlow<Boolean> = combine(
+        isGlobalOwner,
+        myMembership
+    ) { isOwner, membership ->
+        isOwner || membership?.canManageOtaReleases() == true
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val workspaceMeta: StateFlow<WorkspaceMeta?> = combine(
@@ -2415,8 +2422,8 @@ class WorkspaceViewModel(
     }
 
     fun toggleMaintenanceMode(enabled: Boolean, message: String) {
-        if (!hasOwnerAccess() && myMembership.value?.isTechTeamHead() != true) {
-            postBanner("Access denied: Only the Organization Owner and Tech Team Head can toggle Maintenance Mode.", isError = true)
+        if (!hasOwnerAccess() && myMembership.value?.isTechTeamHead() != true && myMembership.value?.isTechAdmin() != true) {
+            postBanner("Access denied: Only the Organization Owner, Tech Admin, or Tech Team Head can toggle Maintenance Mode.", isError = true)
             return
         }
         viewModelScope.launch {
@@ -2427,7 +2434,7 @@ class WorkspaceViewModel(
             if (res.isSuccess) {
                 postBanner(if (enabled) "Maintenance Mode ENABLED." else "Maintenance Mode DISABLED.")
             } else {
-                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Only the Owner and Tech Team Head can toggle Maintenance Mode.", isError = true)
+                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Only the Owner, Tech Admin, or Tech Team Head can toggle Maintenance Mode.", isError = true)
             }
         }
     }
@@ -2442,8 +2449,8 @@ class WorkspaceViewModel(
         apkDownloadUrl: String,
         apkSha256: String
     ) {
-        if (!hasOwnerAccess() && myMembership.value?.isTechTeamHead() != true) {
-            postBanner("Access denied: Only Owner and Tech Team Head can publish OTA updates.", isError = true)
+        if (!hasOwnerAccess() && myMembership.value?.canManageOtaReleases() != true) {
+            postBanner("Access denied: Only Owner, Admins, and Tech Team Head can publish OTA updates.", isError = true)
             return
         }
         viewModelScope.launch {

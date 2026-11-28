@@ -1996,7 +1996,7 @@ fun AdminConsoleScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            "Authorized exclusively for Owner & Tech Team Head",
+                                            "Authorized for Owner, Tech Admin & Tech Team Head",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -2020,8 +2020,36 @@ fun AdminConsoleScreen(
                             )
                         }
                     }
+                } else if (isAdmin) {
+                    Card(
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = aermColors.subtleSurface),
+                        border = BorderStroke(1.dp, aermColors.hairline)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("Maintenance Mode Restricted", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "Only the Organization Owner, Tech Admin, or Tech Team Head can toggle Maintenance Mode.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
 
-                    // Self-Hosted OTA Release & Mandatory Update Publisher (Owner & Tech Team Head)
+                // Self-Hosted OTA Release & Mandatory Update Publisher (Owner, Admins & Tech Team Head)
+                if (isOwner || isAdmin || canControlMaintenance) {
                     Card(
                         shape = MaterialTheme.shapes.large,
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -2163,32 +2191,6 @@ fun AdminConsoleScreen(
                                 Icon(Icons.Outlined.Refresh, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
                                 Text("Test / Check for Update Now")
-                            }
-                        }
-                    }
-                } else if (isAdmin) {
-                    Card(
-                        shape = MaterialTheme.shapes.large,
-                        colors = CardDefaults.cardColors(containerColor = aermColors.subtleSurface),
-                        border = BorderStroke(1.dp, aermColors.hairline)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Lock,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("System Controls Restricted", style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    "Only the Organization Owner and Tech Team Head can manage Maintenance Mode and OTA App Releases.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
                             }
                         }
                     }

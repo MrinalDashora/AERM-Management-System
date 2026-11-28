@@ -2464,7 +2464,7 @@ test("Operations Upgrade: Priority Tasks, Meeting MOM & Soft-Delete, Leave Cance
     })
   );
 
-  // 4. OTA Release Config on systemConfig/global: Owner & Tech Team Head allowed; regular Admin denied
+  // 4. OTA Release Config on systemConfig/global: Owner, Tech Team Head & Admin allowed; non-tech Admin denied on maintenanceMode; non-tech Head denied on OTA
   await assertSucceeds(
     techHeadDb.collection("systemConfig").doc("global").update({
       otaManifestUrl: "https://raw.githubusercontent.com/aerm/ams/main/version.json",
@@ -2478,9 +2478,22 @@ test("Operations Upgrade: Priority Tasks, Meeting MOM & Soft-Delete, Leave Cance
       updatedAt: pastTs(),
     })
   );
-  await assertFails(
+  await assertSucceeds(
     adminDb.collection("systemConfig").doc("global").update({
       latestVersionCode: 3,
+      mandatoryUpdate: true,
+      updatedAt: pastTs(),
+    })
+  );
+  await assertFails(
+    adminDb.collection("systemConfig").doc("global").update({
+      maintenanceMode: true,
+      updatedAt: pastTs(),
+    })
+  );
+  await assertFails(
+    headDb.collection("systemConfig").doc("global").update({
+      latestVersionCode: 4,
       mandatoryUpdate: true,
       updatedAt: pastTs(),
     })

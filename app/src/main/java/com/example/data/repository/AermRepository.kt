@@ -360,9 +360,10 @@ class AermRepository(
             val callerEmail = currentAuthEmail(callerMembership?.email)
             val isOwner = isOwnerIdentity(callerUid, ownerUid, callerMembership?.role, callerEmail)
             val isTechHead = callerMembership?.isTechTeamHead() == true
-            if (!isOwner && !isTechHead) {
+            val isTechAdmin = callerMembership?.isTechAdmin() == true
+            if (!isOwner && !isTechHead && !isTechAdmin) {
                 return Result.failure(
-                    IllegalStateException("Access denied: Only the Organization Owner and Tech Team Head can activate Maintenance Mode.")
+                    IllegalStateException("Access denied: Only the Organization Owner, Tech Admin, or Tech Team Head can activate Maintenance Mode.")
                 )
             }
             db.document(path).update(
@@ -404,10 +405,10 @@ class AermRepository(
                 .toObject(WorkspaceMembership::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
             val callerEmail = currentAuthEmail(callerMembership?.email)
             val isOwner = isOwnerIdentity(callerUid, ownerUid, callerMembership?.role, callerEmail)
-            val isTechHead = callerMembership?.isTechTeamHead() == true
-            if (!isOwner && !isTechHead) {
+            val canPublishOta = isOwner || callerMembership?.canManageOtaReleases() == true
+            if (!canPublishOta) {
                 return Result.failure(
-                    IllegalStateException("Access denied: Only the Organization Owner and Tech Team Head can manage OTA releases.")
+                    IllegalStateException("Access denied: Only the Organization Owner, Admins, and Tech Team Head can manage OTA releases.")
                 )
             }
             db.document(path).update(

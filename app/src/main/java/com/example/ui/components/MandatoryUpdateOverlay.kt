@@ -32,6 +32,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -67,6 +68,7 @@ fun MandatoryUpdateOverlay(
     val clipboard = LocalClipboardManager.current
     val aermColors = LocalAermColors.current
     var copiedHash by remember { mutableStateOf(false) }
+    var copiedUrl by remember { mutableStateOf(false) }
 
     // Permanently absorb back presses so this mandatory update gate cannot be bypassed
     BackHandler(enabled = true) {}
@@ -269,16 +271,31 @@ fun MandatoryUpdateOverlay(
 
                     Spacer(Modifier.height(4.dp))
 
+                    val normalizedApkUrl = remember(info.apkUrl) {
+                        val raw = info.apkUrl.trim()
+                        if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) {
+                            raw
+                        } else {
+                            "https://$raw"
+                        }
+                    }
+
                     Button(
                         onClick = {
-                            val raw = info.apkUrl.trim()
-                            val normalized = if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) {
-                                raw
-                            } else {
-                                "https://$raw"
+                            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(normalizedApkUrl)).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(normalized)))
+                            val launched = runCatching {
+                                context.startActivity(viewIntent)
+                            }.isSuccess
+                            if (!launched) {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent.createChooser(viewIntent, "Open Update Download Link").apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    )
+                                }
                             }
                         },
                         modifier = Modifier
@@ -289,6 +306,21 @@ fun MandatoryUpdateOverlay(
                         Icon(Icons.Outlined.Download, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text("Update Now (Download APK)", fontWeight = FontWeight.Bold)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(normalizedApkUrl))
+                            copiedUrl = true
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("copy_ota_url_button")
+                    ) {
+                        Icon(Icons.Outlined.ContentCopy, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (copiedUrl) "Download Link Copied!" else "Copy Download Link")
                     }
 
                     Text(
