@@ -2798,6 +2798,80 @@ test("Backup Restore: Admin/Owner can restore missing historical docs authored b
   );
 });
 
+test("OTA Auto-Email Broadcast: app_update emailOutbox (up to 50 recipients) and system update notifications succeed for Owner/Admin; invalid payloads & member spoofs denied", async () => {
+  await seedOrganization();
+  const ts = pastTs();
+  const oDb = ownerDb();
+  const memberDb = testEnv.authenticatedContext(INV_MEMBER_UID).firestore();
+
+  const batchRecipients = Array.from({ length: 30 }, (_, i) => `member${i}@aerm.org`);
+  const oversizedRecipients = Array.from({ length: 51 }, (_, i) => `member${i}@aerm.org`);
+
+  // 1. Owner logs an app_update emailOutbox batch with 30 recipients
+  await assertSucceeds(
+    oDb.collection("emailOutbox").doc("ota_mail_batch_1").set({
+      senderUid: OWNER_UID,
+      workspaceId: "aerm_main",
+      recipientEmails: batchRecipients,
+      subject: "AERM AMS Update Available (v1.2) - Please Update the App",
+      body: "Please update the app using the Google Drive link: https://drive.google.com/file/d/abc123/view",
+      category: "app_update",
+      deliveryStatus: "sent",
+      errorDetail: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 2. Oversized recipient list (>50) is rejected
+  await assertFails(
+    oDb.collection("emailOutbox").doc("ota_mail_batch_oversized").set({
+      senderUid: OWNER_UID,
+      workspaceId: "aerm_main",
+      recipientEmails: oversizedRecipients,
+      subject: "AERM AMS Update Available (v1.2) - Please Update the App",
+      body: "Please update the app.",
+      category: "app_update",
+      deliveryStatus: "sent",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 3. Owner broadcasts in-app 'system' update notification to a member; regular member cannot spoof it
+  await assertSucceeds(
+    oDb.collection("workspaces").doc("aerm_main").collection("notifications").doc("notif_ota_v12").set({
+      workspaceId: "aerm_main",
+      recipientUid: INV_MEMBER_UID,
+      senderUid: OWNER_UID,
+      teamId: "all",
+      type: "system",
+      title: "App Update Available (v1.2)",
+      body: "Please update the AERM AMS app using the latest download link.",
+      referenceId: "https://drive.google.com/file/d/abc123/view",
+      isRead: false,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertFails(
+    memberDb.collection("workspaces").doc("aerm_main").collection("notifications").doc("notif_ota_spoof").set({
+      workspaceId: "aerm_main",
+      recipientUid: MEDIA_MEMBER_UID,
+      senderUid: INV_MEMBER_UID,
+      teamId: "all",
+      type: "system",
+      title: "Fake Update",
+      body: "Spoofed update link",
+      referenceId: "https://evil.example.com/app.apk",
+      isRead: false,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+});
+
+
 
 
 

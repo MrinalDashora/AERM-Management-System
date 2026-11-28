@@ -144,6 +144,7 @@ fun AdminConsoleScreen(
     val isRestoringBackup by viewModel.isRestoringBackup.collectAsStateWithLifecycle()
     val backupRestoreReport by viewModel.backupRestoreReport.collectAsStateWithLifecycle()
     val backupProgressLabel by viewModel.backupProgressLabel.collectAsStateWithLifecycle()
+    val isPublishingOta by viewModel.isPublishingOta.collectAsStateWithLifecycle()
     val effectiveRole by viewModel.effectiveRole.collectAsStateWithLifecycle()
     val departmentInfos by viewModel.departmentInfos.collectAsStateWithLifecycle()
     val memberJoinRequests by viewModel.memberJoinRequests.collectAsStateWithLifecycle()
@@ -261,6 +262,7 @@ fun AdminConsoleScreen(
     var otaReleaseNotesInput by rememberSaveable(systemConfig?.releaseNotes) {
         mutableStateOf(systemConfig?.releaseNotes.orEmpty())
     }
+    var otaSendEmailSwitch by rememberSaveable { mutableStateOf(true) }
     var editingMember by remember { mutableStateOf<WorkspaceMembership?>(null) }
     var inspectedMember by remember { mutableStateOf<WorkspaceMembership?>(null) }
     var inspectedInviteSlot by remember { mutableStateOf<MemberSlot?>(null) }
@@ -2147,8 +2149,8 @@ fun AdminConsoleScreen(
                             OutlinedTextField(
                                 value = otaApkDownloadUrlInput,
                                 onValueChange = { otaApkDownloadUrlInput = it },
-                                label = { Text("GitHub Release APK Download URL") },
-                                placeholder = { Text("https://github.com/org/repo/releases/download/v1.1.0/aerm.apk") },
+                                label = { Text("Google Drive / APK Download Link") },
+                                placeholder = { Text("https://drive.google.com/file/d/.../view?usp=sharing") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth().testTag("ota_apk_url_input")
                             )
@@ -2167,6 +2169,43 @@ fun AdminConsoleScreen(
                                 maxLines = 5,
                                 modifier = Modifier.fillMaxWidth().testTag("ota_release_notes_input")
                             )
+                            val memberEmailCount = remember(memberships, systemConfig?.ownerEmail) {
+                                buildSet {
+                                    memberships.forEach { m ->
+                                        val e = m.email.trim().lowercase()
+                                        if (e.contains("@")) add(e)
+                                    }
+                                    val ownerE = systemConfig?.ownerEmail?.trim()?.lowercase().orEmpty()
+                                    if (ownerE.contains("@")) add(ownerE)
+                                }.size
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Auto-Email All Members with Drive Link",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = if (viewModel.isSmtpConfigured) {
+                                            "Automatically emails $memberEmailCount members asking them to update the app"
+                                        } else {
+                                            "Logs email for $memberEmailCount members (add SMTP secrets to send live)"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = otaSendEmailSwitch,
+                                    onCheckedChange = { otaSendEmailSwitch = it },
+                                    modifier = Modifier.testTag("ota_send_email_switch")
+                                )
+                            }
                             Button(
                                 onClick = {
                                     viewModel.saveOtaReleaseConfig(
@@ -2177,15 +2216,42 @@ fun AdminConsoleScreen(
                                         mandatoryUpdate = otaMandatorySwitch,
                                         releaseNotes = otaReleaseNotesInput,
                                         apkDownloadUrl = otaApkDownloadUrlInput,
-                                        apkSha256 = otaApkSha256Input
+                                        apkSha256 = otaApkSha256Input,
+                                        sendUpdateEmail = otaSendEmailSwitch
                                     )
                                 },
+                                enabled = !isPublishingOta,
                                 modifier = Modifier.fillMaxWidth().height(48.dp).testTag("save_ota_config_button")
                             ) {
-                                Text("Save & Publish OTA Release")
+                                Text(
+                                    if (isPublishingOta) {
+                                        "Publishing & Emailing Members..."
+                                    } else if (otaSendEmailSwitch) {
+                                        "Publish Update & Email All Members"
+                                    } else {
+                                        "Save & Publish OTA Release"
+                                    }
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.sendOtaUpdateEmailNow(
+                                        latestVersionName = otaLatestVersionNameInput,
+                                        latestVersionCode = otaLatestVersionCodeInput.toLongOrNull() ?: 0L,
+                                        apkDownloadUrl = otaApkDownloadUrlInput,
+                                        releaseNotes = otaReleaseNotesInput
+                                    )
+                                },
+                                enabled = !isPublishingOta && otaApkDownloadUrlInput.isNotBlank(),
+                                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("send_ota_email_now_button")
+                            ) {
+                                Icon(Icons.Outlined.Email, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Send Update Email Now ($memberEmailCount)")
                             }
                             OutlinedButton(
                                 onClick = { viewModel.recheckForUpdates() },
+                                enabled = !isPublishingOta,
                                 modifier = Modifier.fillMaxWidth().height(48.dp).testTag("recheck_ota_button")
                             ) {
                                 Icon(Icons.Outlined.Refresh, contentDescription = null)

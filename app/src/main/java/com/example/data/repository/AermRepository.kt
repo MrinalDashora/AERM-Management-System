@@ -433,6 +433,49 @@ class AermRepository(
         }
     }
 
+    suspend fun broadcastAppUpdateNotifications(
+        workspaceId: String,
+        recipientUids: List<String>,
+        versionLabel: String,
+        apkDownloadUrl: String
+    ): Result<Int> {
+        val senderUid = requireUserId()
+        val cleanTargets = recipientUids.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (cleanTargets.isEmpty()) return Result.success(0)
+        return try {
+            val col = db.collection("workspaces").document(workspaceId).collection("notifications")
+            val title = "App Update Available ($versionLabel)".take(140)
+            val body = "Please update AERM AMS to $versionLabel. Download link: ${apkDownloadUrl.trim()}".take(600)
+            var sent = 0
+            cleanTargets.forEach { targetUid ->
+                runCatching {
+                    col.document().set(
+                        mapOf(
+                            "workspaceId" to workspaceId,
+                            "recipientUid" to targetUid,
+                            "senderUid" to senderUid,
+                            "teamId" to "all",
+                            "type" to "system",
+                            "title" to title,
+                            "body" to body,
+                            "referenceId" to "ota_$versionLabel".take(128),
+                            "isRead" to false,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                    sent++
+                }
+            }
+            Result.success(sent)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "workspaces/$workspaceId/notifications", auth)
+            Result.failure(e)
+        }
+    }
+
     // Owner is permanently locked to tanujkumar2405@gmail.com by security rules & policy.
 
 

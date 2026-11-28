@@ -118,6 +118,12 @@ class WorkspaceViewModel(
     private val _mandatoryUpdateInfo = MutableStateFlow<MandatoryUpdateInfo?>(null)
     val mandatoryUpdateInfo: StateFlow<MandatoryUpdateInfo?> = _mandatoryUpdateInfo.asStateFlow()
 
+    private val _isPublishingOta = MutableStateFlow(false)
+    val isPublishingOta: StateFlow<Boolean> = _isPublishingOta.asStateFlow()
+
+    val isSmtpConfigured: Boolean
+        get() = smtpMailer.isConfigured()
+
     private val _banner = MutableStateFlow<BannerMessage?>(null)
     val banner: StateFlow<BannerMessage?> = _banner.asStateFlow()
 
@@ -2447,29 +2453,199 @@ class WorkspaceViewModel(
         mandatoryUpdate: Boolean,
         releaseNotes: String,
         apkDownloadUrl: String,
-        apkSha256: String
+        apkSha256: String,
+        sendUpdateEmail: Boolean = true
     ) {
         if (!hasOwnerAccess() && myMembership.value?.canManageOtaReleases() != true) {
             postBanner("Access denied: Only Owner, Admins, and Tech Team Head can publish OTA updates.", isError = true)
             return
         }
+        if (_isPublishingOta.value) return
         viewModelScope.launch {
-            val res = repository.updateOtaConfig(
-                otaManifestUrl = otaManifestUrl,
-                latestVersionName = latestVersionName,
-                latestVersionCode = latestVersionCode,
-                minSupportedVersionCode = minSupportedVersionCode,
-                mandatoryUpdate = mandatoryUpdate,
-                releaseNotes = releaseNotes,
-                apkDownloadUrl = apkDownloadUrl,
-                apkSha256 = apkSha256
-            )
-            if (res.isSuccess) {
-                postBanner("Saved OTA update settings. Clients will enforce updates automatically.")
-                recheckForUpdates()
-            } else {
-                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Could not save OTA settings.", isError = true)
+            _isPublishingOta.value = true
+            try {
+                val res = repository.updateOtaConfig(
+                    otaManifestUrl = otaManifestUrl,
+                    latestVersionName = latestVersionName,
+                    latestVersionCode = latestVersionCode,
+                    minSupportedVersionCode = minSupportedVersionCode,
+                    mandatoryUpdate = mandatoryUpdate,
+                    releaseNotes = releaseNotes,
+                    apkDownloadUrl = apkDownloadUrl,
+                    apkSha256 = apkSha256
+                )
+                if (res.isSuccess) {
+                    recheckForUpdates()
+                    val cleanUrl = apkDownloadUrl.trim()
+                    val versionLabel = latestVersionName.trim()
+                        .takeIf { it.isNotBlank() }
+                        ?.let { if (it.startsWith("v", ignoreCase = true)) it else "v$it" }
+                        ?: "v$latestVersionCode"
+
+                    if (cleanUrl.isNotBlank()) {
+                        val ws = _activeWorkspaceId.value
+                        val memberUids = memberships.value.map { it.uid }.filter { it.isNotBlank() }.distinct()
+                        repository.broadcastAppUpdateNotifications(
+                            workspaceId = ws.id,
+                            recipientUids = memberUids,
+                            versionLabel = versionLabel,
+                            apkDownloadUrl = cleanUrl
+                        )
+                    }
+
+                    if (sendUpdateEmail && cleanUrl.isNotBlank()) {
+                        val emailSummary = dispatchOtaUpdateEmails(
+                            versionLabel = versionLabel,
+                            versionCode = latestVersionCode,
+                            apkDownloadUrl = cleanUrl,
+                            releaseNotes = releaseNotes
+                        )
+                        postBanner("OTA $versionLabel published! $emailSummary")
+                    } else {
+                        postBanner("Saved OTA update settings. Clients will enforce updates automatically.")
+                    }
+                } else {
+                    postBanner(res.exceptionOrNull()?.localizedMessage ?: "Could not save OTA settings.", isError = true)
+                }
+            } finally {
+                _isPublishingOta.value = false
             }
+        }
+    }
+
+    fun sendOtaUpdateEmailNow(
+        latestVersionName: String,
+        latestVersionCode: Long,
+        apkDownloadUrl: String,
+        releaseNotes: String
+    ) {
+        if (!hasOwnerAccess() && myMembership.value?.canManageOtaReleases() != true) {
+            postBanner("Access denied: Only Owner, Admins, and Tech Team Head can send update emails.", isError = true)
+            return
+        }
+        val cleanUrl = apkDownloadUrl.trim()
+        if (cleanUrl.isBlank()) {
+            postBanner("Please enter the Google Drive / APK download link first.", isError = true)
+            return
+        }
+        if (_isPublishingOta.value) return
+        viewModelScope.launch {
+            _isPublishingOta.value = true
+            try {
+                val versionLabel = latestVersionName.trim()
+                    .takeIf { it.isNotBlank() }
+                    ?.let { if (it.startsWith("v", ignoreCase = true)) it else "v$it" }
+                    ?: "v$latestVersionCode"
+                val summary = dispatchOtaUpdateEmails(
+                    versionLabel = versionLabel,
+                    versionCode = latestVersionCode,
+                    apkDownloadUrl = cleanUrl,
+                    releaseNotes = releaseNotes
+                )
+                postBanner(summary)
+            } finally {
+                _isPublishingOta.value = false
+            }
+        }
+    }
+
+    private suspend fun dispatchOtaUpdateEmails(
+        versionLabel: String,
+        versionCode: Long,
+        apkDownloadUrl: String,
+        releaseNotes: String
+    ): String {
+        val ws = _activeWorkspaceId.value
+        val actorName = myMembership.value?.displayName?.takeIf { it.isNotBlank() }
+            ?: userAccount.value?.displayName?.takeIf { it.isNotBlank() }
+            ?: "AERM Admin"
+
+        val allEmails = buildList {
+            memberships.value.forEach { m ->
+                val e = m.email.trim()
+                if (e.contains("@")) add(e)
+            }
+            val ownerEmail = systemConfig.value?.ownerEmail?.trim().orEmpty()
+            if (ownerEmail.contains("@")) add(ownerEmail)
+        }.distinctBy { it.lowercase() }
+
+        if (allEmails.isEmpty()) {
+            return "No member email addresses found."
+        }
+
+        val normalizedUrl = if (apkDownloadUrl.startsWith("http://", true) || apkDownloadUrl.startsWith("https://", true)) {
+            apkDownloadUrl
+        } else {
+            "https://$apkDownloadUrl"
+        }
+
+        val formattedNotes = releaseNotes
+            .lines()
+            .map { it.trim().removePrefix("-").removePrefix("•").trim() }
+            .filter { it.isNotBlank() }
+            .joinToString("\n") { "- $it" }
+            .ifBlank { "- Performance improvements and latest AERM AMS features" }
+
+        val subject = "AERM AMS Update Available ($versionLabel) - Please Update the App"
+        val body = """
+            Hello AERM Team,
+
+            A new update for the AERM AMS app ($versionLabel, Build $versionCode) is now available.
+            Please update the app right away to continue using AERM smoothly.
+
+            Download & Update Link (Google Drive / APK):
+            $normalizedUrl
+
+            What's New in $versionLabel:
+            $formattedNotes
+
+            How to update safely:
+            1. Tap the download link above to download the latest AERM AMS APK.
+            2. Open the downloaded file and tap "Update" (do not uninstall your existing app).
+
+            Published by: $actorName
+            AERM Management System
+        """.trimIndent()
+
+        var sentCount = 0
+        var previewCount = 0
+        var failedCount = 0
+        var lastError: String? = null
+
+        allEmails.chunked(20).forEach { batch ->
+            val delivery = smtpMailer.sendEmail(batch, subject, body)
+            val statusStr = when (delivery) {
+                is SmtpDeliveryResult.Sent -> {
+                    sentCount += batch.size
+                    "sent"
+                }
+                is SmtpDeliveryResult.Unconfigured -> {
+                    previewCount += batch.size
+                    lastError = delivery.reason
+                    "preview_only"
+                }
+                is SmtpDeliveryResult.Failed -> {
+                    failedCount += batch.size
+                    lastError = delivery.error
+                    "failed"
+                }
+            }
+            repository.recordEmailOutbox(
+                workspaceId = ws.id,
+                recipientEmails = batch,
+                subject = subject,
+                body = body,
+                category = "app_update",
+                deliveryStatus = statusStr,
+                errorDetail = lastError
+            )
+        }
+
+        return when {
+            sentCount > 0 && failedCount == 0 -> "Update email sent to $sentCount members with download link."
+            sentCount > 0 -> "Update email sent to $sentCount members ($failedCount failed)."
+            previewCount > 0 -> "Saved to Outbox for $previewCount members (configure SMTP_EMAIL & SMTP_APP_PASSWORD in Secrets to send live emails)."
+            else -> "Email delivery failed: ${lastError ?: "SMTP error"}."
         }
     }
 

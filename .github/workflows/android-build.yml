@@ -51,6 +51,26 @@ jobs:
           printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
           python3 -c "import json; d=json.load(open('app/google-services.json')); assert d['client'][0]['client_info']['android_client_info']['package_name'] == 'com.aistudio.aerm.k9x4m2'; print('Firebase configuration verified')"
 
+      - name: Restore Optional SMTP Config (.env)
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
+        run: |
+          if [ -n "$SMTP_EMAIL" ] && [ -n "$SMTP_APP_PASSWORD" ]; then
+            {
+              echo "SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}"
+              echo "SMTP_PORT=${SMTP_PORT:-465}"
+              echo "SMTP_EMAIL=${SMTP_EMAIL}"
+              echo "SMTP_APP_PASSWORD=${SMTP_APP_PASSWORD}"
+              echo "OWNER_EMAIL=tanujkumar2405@gmail.com"
+            } > .env
+            echo "SMTP .env configured for Release APK"
+          else
+            echo "SMTP GitHub Secrets not set; skipping .env"
+          fi
+
       - name: Build AMS Release APK
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
@@ -96,4 +116,4 @@ jobs:
       - name: Cleanup Signing Files
         if: always()
         run: |
-          rm -f my-upload-key.jks app/google-services.json
+          rm -f my-upload-key.jks app/google-services.json .env

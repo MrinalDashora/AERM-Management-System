@@ -593,10 +593,10 @@ service cloud.firestore {
         data.keys().hasOnly(['senderUid', 'workspaceId', 'recipientEmails', 'subject', 'body', 'category', 'deliveryStatus', 'errorDetail', 'createdAt', 'updatedAt']) &&
         data.senderUid == request.auth.uid &&
         isValidWorkspaceId(data.workspaceId) &&
-        isStringListBounded(data.recipientEmails, 25) &&
+        isStringListBounded(data.recipientEmails, 50) &&
         isStringBounded(data.subject, 1, 200) &&
         isStringBounded(data.body, 1, 5000) &&
-        data.category in ['invite', 'welcome', 'task', 'meeting', 'otp', 'password_reset'] &&
+        data.category in ['invite', 'welcome', 'task', 'meeting', 'otp', 'password_reset', 'app_update'] &&
         data.deliveryStatus in ['sent', 'preview_only', 'failed'] &&
         (!('errorDetail' in data) || data.errorDetail == null || isStringBounded(data.errorDetail, 0, 500)) &&
         isValidTimestamp(data.createdAt) &&
