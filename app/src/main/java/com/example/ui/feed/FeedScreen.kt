@@ -43,6 +43,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.rounded.Add
@@ -146,16 +147,37 @@ fun FeedScreen(
         myMembership?.headTeamIds()?.isNotEmpty() == true
     val availableSubTabs = remember(canSeeAnnouncementsTab) {
         if (!canSeeAnnouncementsTab) {
-            listOf(FeedSubTab.WORK_FEED, FeedSubTab.ATTENDANCE)
+            listOf(FeedSubTab.WORK_FEED, FeedSubTab.NOTICES, FeedSubTab.ATTENDANCE)
         } else {
-            listOf(FeedSubTab.WORK_FEED, FeedSubTab.ANNOUNCEMENTS, FeedSubTab.ATTENDANCE)
+            listOf(FeedSubTab.WORK_FEED, FeedSubTab.ANNOUNCEMENTS, FeedSubTab.NOTICES, FeedSubTab.ATTENDANCE)
         }
+    }
+
+    val regularAnnouncementsState = remember(announcementsState) {
+        when (val s = announcementsState) {
+            is UiState.Success -> UiState.Success(s.data.filter { !it.isPriorityNotice })
+            is UiState.Loading -> UiState.Loading
+            is UiState.Error -> s
+        }
+    }
+    val priorityNoticesState = remember(announcementsState) {
+        when (val s = announcementsState) {
+            is UiState.Success -> UiState.Success(s.data.filter { it.isPriorityNotice })
+            is UiState.Loading -> UiState.Loading
+            is UiState.Error -> s
+        }
+    }
+    val unseenNoticesCount = remember(priorityNoticesState, viewModel.userId) {
+        (priorityNoticesState as? UiState.Success)?.data?.count { notice ->
+            notice.authorUid != viewModel.userId && !notice.isSeenBy(viewModel.userId)
+        } ?: 0
     }
 
     var selectedSubTab by rememberSaveable { mutableStateOf(FeedSubTab.WORK_FEED) }
     var highlightedAnnouncementId by rememberSaveable { mutableStateOf<String?>(null) }
     var highlightedLeaveId by rememberSaveable { mutableStateOf<String?>(null) }
     var showAnnouncementSheet by rememberSaveable { mutableStateOf(false) }
+    var sheetDefaultPriorityNotice by rememberSaveable { mutableStateOf(false) }
     var editingAnnouncement by remember { mutableStateOf<WorkspaceAnnouncement?>(null) }
     var editingFeedPost by remember { mutableStateOf<FeedPost?>(null) }
     var pendingDeleteFeedPost by remember { mutableStateOf<FeedPost?>(null) }
@@ -166,7 +188,7 @@ fun FeedScreen(
         }
     }
 
-    LaunchedEffect(pendingFeedSubTab, pendingOpenAnnouncementId, pendingOpenLeaveId, availableSubTabs) {
+    LaunchedEffect(pendingFeedSubTab, pendingOpenAnnouncementId, pendingOpenLeaveId, availableSubTabs, announcementsState) {
         val reqTab = pendingFeedSubTab
         val reqAnn = pendingOpenAnnouncementId
         val reqLeave = pendingOpenLeaveId
@@ -174,8 +196,16 @@ fun FeedScreen(
             if (reqTab != null && reqTab in availableSubTabs) {
                 selectedSubTab = reqTab
             }
-            if (reqAnn != null && FeedSubTab.ANNOUNCEMENTS in availableSubTabs) {
-                selectedSubTab = FeedSubTab.ANNOUNCEMENTS
+            if (reqAnn != null) {
+                val matchingNotice = (announcementsState as? UiState.Success)?.data?.firstOrNull { it.id == reqAnn }
+                val targetTab = when {
+                    reqTab == FeedSubTab.NOTICES || matchingNotice?.isPriorityNotice == true -> FeedSubTab.NOTICES
+                    FeedSubTab.ANNOUNCEMENTS in availableSubTabs -> FeedSubTab.ANNOUNCEMENTS
+                    else -> FeedSubTab.NOTICES
+                }
+                if (targetTab in availableSubTabs) {
+                    selectedSubTab = targetTab
+                }
                 highlightedAnnouncementId = reqAnn
             }
             if (reqLeave != null && FeedSubTab.ATTENDANCE in availableSubTabs) {
@@ -239,6 +269,11 @@ fun FeedScreen(
                 ) {
                     availableSubTabs.forEachIndexed { index, subTab ->
                         val isSelected = selectedSubTab == subTab
+                        val tabLabel = if (subTab == FeedSubTab.NOTICES && unseenNoticesCount > 0) {
+                            "${subTab.label} ($unseenNoticesCount)"
+                        } else {
+                            subTab.label
+                        }
                         SegmentedButton(
                             selected = isSelected,
                             onClick = { selectedSubTab = subTab },
@@ -250,7 +285,7 @@ fun FeedScreen(
                             modifier = Modifier.testTag("feed_subtab_${subTab.name.lowercase()}")
                         ) {
                             Text(
-                                text = subTab.label,
+                                text = tabLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1,
@@ -437,10 +472,53 @@ fun FeedScreen(
                 }
                 FeedSubTab.ANNOUNCEMENTS -> {
                     AnnouncementsTabContent(
-                        announcementsState = announcementsState,
+                        announcementsState = regularAnnouncementsState,
                         effectiveRole = effectiveRole,
                         currentUserId = viewModel.userId,
                         highlightedAnnouncementId = highlightedAnnouncementId,
+                        isNoticesMode = false,
+                        memberships = memberships,
+                        onAcknowledgeNotice = { viewModel.acknowledgePriorityNotice(it) },
+                        onEditAnnouncement = { editingAnnouncement = it },
+                        onDeleteAnnouncement = { viewModel.deleteAnnouncement(it) },
+                        onOpenAttachment = { ann ->
+                            viewModel.openAnnouncementAttachment(ann) { file, mimeType ->
+                                val fileUri = FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    file
+                                )
+                                val resolvedMime = mimeType.ifBlank { "*/*" }
+                                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(fileUri, resolvedMime)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                val opened = runCatching { context.startActivity(viewIntent) }.isSuccess
+                                if (!opened) {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = resolvedMime
+                                        putExtra(Intent.EXTRA_STREAM, fileUri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent.createChooser(shareIntent, "Open or Save ${file.name}")
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    )
+                }
+                FeedSubTab.NOTICES -> {
+                    AnnouncementsTabContent(
+                        announcementsState = priorityNoticesState,
+                        effectiveRole = effectiveRole,
+                        currentUserId = viewModel.userId,
+                        highlightedAnnouncementId = highlightedAnnouncementId,
+                        isNoticesMode = true,
+                        memberships = memberships,
+                        onAcknowledgeNotice = { viewModel.acknowledgePriorityNotice(it) },
                         onEditAnnouncement = { editingAnnouncement = it },
                         onDeleteAnnouncement = { viewModel.deleteAnnouncement(it) },
                         onOpenAttachment = { ann ->
@@ -530,7 +608,10 @@ fun FeedScreen(
             canPostAnnouncements
         ) {
             FloatingActionButton(
-                onClick = { showAnnouncementSheet = true },
+                onClick = {
+                    sheetDefaultPriorityNotice = false
+                    showAnnouncementSheet = true
+                },
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier
@@ -545,6 +626,31 @@ fun FeedScreen(
                 ) {
                     Icon(Icons.Outlined.Campaign, contentDescription = null)
                     Text("Post Announcement", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        } else if (
+            selectedSubTab == FeedSubTab.NOTICES &&
+            canPostAnnouncements
+        ) {
+            FloatingActionButton(
+                onClick = {
+                    sheetDefaultPriorityNotice = true
+                    showAnnouncementSheet = true
+                },
+                containerColor = MaterialTheme.colorScheme.error,
+                contentColor = MaterialTheme.colorScheme.onError,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(20.dp)
+                    .testTag("post_priority_notice_fab")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Outlined.NotificationsActive, contentDescription = null)
+                    Text("Post Priority Notice", style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
@@ -589,20 +695,32 @@ fun FeedScreen(
             effectiveRole = effectiveRole,
             myMembership = myMembership,
             teams = teams,
+            memberships = memberships,
             isAiPolishing = isAiPolishing,
+            defaultPriorityNotice = sheetDefaultPriorityNotice,
             initialAnnouncement = null,
             onPolishBody = { titleHint, draft, onResult ->
                 viewModel.polishTextWithGemini(
-                    kind = "team announcement",
-                    titleHint = titleHint.ifBlank { "AERM Announcement" },
+                    kind = if (sheetDefaultPriorityNotice) "priority notice" else "team announcement",
+                    titleHint = titleHint.ifBlank { if (sheetDefaultPriorityNotice) "AERM Priority Notice" else "AERM Announcement" },
                     draftText = draft,
                     onPolished = onResult
                 )
             },
             onDismiss = { showAnnouncementSheet = false },
-            onPublish = { title, body, scope, teamId, teamName, attachmentUri ->
+            onPublish = { title, body, scope, teamId, teamName, attachmentUri, isPriorityNotice, targetMemberUids, targetMemberNames ->
                 showAnnouncementSheet = false
-                viewModel.postAnnouncement(title, body, scope, teamId, teamName, attachmentUri)
+                viewModel.postAnnouncement(
+                    title = title,
+                    body = body,
+                    scope = scope,
+                    targetTeamId = teamId,
+                    targetTeamName = teamName,
+                    attachmentUri = attachmentUri,
+                    isPriorityNotice = isPriorityNotice,
+                    targetMemberUids = targetMemberUids,
+                    targetMemberNames = targetMemberNames
+                )
             }
         )
     }
@@ -612,18 +730,20 @@ fun FeedScreen(
             effectiveRole = effectiveRole,
             myMembership = myMembership,
             teams = teams,
+            memberships = memberships,
             isAiPolishing = isAiPolishing,
+            defaultPriorityNotice = targetAnn.isPriorityNotice,
             initialAnnouncement = targetAnn,
             onPolishBody = { titleHint, draft, onResult ->
                 viewModel.polishTextWithGemini(
-                    kind = "team announcement",
+                    kind = if (targetAnn.isPriorityNotice) "priority notice" else "team announcement",
                     titleHint = titleHint.ifBlank { "AERM Announcement" },
                     draftText = draft,
                     onPolished = onResult
                 )
             },
             onDismiss = { editingAnnouncement = null },
-            onPublish = { title, body, scope, teamId, teamName, _ ->
+            onPublish = { title, body, scope, teamId, teamName, _, _, _, _ ->
                 viewModel.updateAnnouncement(
                     announcement = targetAnn,
                     title = title,

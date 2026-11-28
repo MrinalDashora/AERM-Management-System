@@ -30,12 +30,15 @@ import java.util.concurrent.TimeUnit
 
 object AermNotificationManager {
     const val CHANNEL_ALERTS = "aerm_alerts"
+    const val CHANNEL_PRIORITY_NOTICES = "aerm_priority_notices"
     const val CHANNEL_TASK_DEADLINES = "aerm_task_deadlines"
     const val CHANNEL_MEETING_REMINDERS = "aerm_meeting_reminders"
 
     private const val TAG_TASK_REMINDER = "aerm_task_deadline_reminder"
     private const val TAG_MEETING_REMINDER = "aerm_meeting_reminder"
     private const val UNIQUE_BG_SYNC = "aerm_bg_notif_sync"
+    private const val UNIQUE_BG_FAST_PULSE = "aerm_bg_notif_fast_pulse"
+    private const val UNIQUE_BG_IMMEDIATE = "aerm_bg_notif_immediate"
 
     private const val HOURS_24_MS = 24L * 60L * 60L * 1000L
     private const val HOURS_12_MS = 12L * 60L * 60L * 1000L
@@ -59,6 +62,17 @@ object AermNotificationManager {
                 description = "Instant alerts for tasks, announcements, approvals, and meetings."
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0L, 220L, 120L, 220L)
+                setSound(soundUri, audioAttrs)
+                lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+            },
+            NotificationChannel(
+                CHANNEL_PRIORITY_NOTICES,
+                "Priority Notices",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Urgent org-wide, department, and individual priority notices."
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0L, 320L, 120L, 320L, 120L, 320L)
                 setSound(soundUri, audioAttrs)
                 lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
             },
@@ -246,11 +260,48 @@ object AermNotificationManager {
             ExistingPeriodicWorkPolicy.KEEP,
             request
         )
+        scheduleFastBackgroundPulse(context, delayMinutes = 2L)
+    }
+
+    /**
+     * Chains a lightweight 2-minute WorkManager pulse alongside the 15-minute periodic watchdog
+     * so closed-app alerts arrive far faster while staying 100% Google Play compliant.
+     */
+    fun scheduleFastBackgroundPulse(context: Context, delayMinutes: Long = 2L) {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val pulse = OneTimeWorkRequestBuilder<BackgroundNotificationSyncWorker>()
+            .setInitialDelay(delayMinutes.coerceAtLeast(1L), TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            UNIQUE_BG_FAST_PULSE,
+            ExistingWorkPolicy.REPLACE,
+            pulse
+        )
+    }
+
+    fun triggerImmediateBackgroundCheck(context: Context) {
+        ensureChannels(context)
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val immediate = OneTimeWorkRequestBuilder<BackgroundNotificationSyncWorker>()
+            .setConstraints(constraints)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            UNIQUE_BG_IMMEDIATE,
+            ExistingWorkPolicy.KEEP,
+            immediate
+        )
     }
 
     fun cancelAllBackgroundWork(context: Context) {
         val wm = WorkManager.getInstance(context)
         wm.cancelUniqueWork(UNIQUE_BG_SYNC)
+        wm.cancelUniqueWork(UNIQUE_BG_FAST_PULSE)
+        wm.cancelUniqueWork(UNIQUE_BG_IMMEDIATE)
         wm.cancelAllWorkByTag(TAG_TASK_REMINDER)
         wm.cancelAllWorkByTag(TAG_MEETING_REMINDER)
     }

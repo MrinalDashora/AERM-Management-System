@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +38,8 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.EventAvailable
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.Schedule
@@ -332,8 +335,10 @@ fun MeetingsScreen(
                 }
                 is UiState.Success -> {
                     val showRequestsInTab = selectedTab == MeetingListTab.ALL || selectedTab == MeetingListTab.UPCOMING
+                    val showRecentDecisions = selectedTab == MeetingListTab.ALL && resolvedApprovals.isNotEmpty() && myLeaderRequests.isEmpty()
                     val hasAnyItems = visibleMeetings.isNotEmpty() ||
-                        (showRequestsInTab && (pendingApprovals.isNotEmpty() || myLeaderRequests.isNotEmpty() || resolvedApprovals.isNotEmpty()))
+                        (showRequestsInTab && (pendingApprovals.isNotEmpty() || myLeaderRequests.isNotEmpty())) ||
+                        showRecentDecisions
 
                     if (!hasAnyItems) {
                         Box(
@@ -410,11 +415,13 @@ fun MeetingsScreen(
                                 }
                             }
 
-                            if (showRequestsInTab && resolvedApprovals.isNotEmpty() && myLeaderRequests.isEmpty()) {
+                            if (showRecentDecisions) {
                                 item(key = "recent_meeting_decisions") {
                                     MeetingRequestHistoryCard(
                                         title = "Recent Meeting Decisions",
                                         requests = resolvedApprovals,
+                                        collapsible = true,
+                                        initiallyExpanded = false,
                                         canDeleteRequest = { req ->
                                             isAdminOrOwner || req.requestedByUid == viewModel.userId || myMembership?.isHeadOfTeam(req.teamId) == true
                                         },
@@ -867,100 +874,164 @@ private fun MeetingRequestHistoryCard(
     title: String,
     requests: List<MeetingRequest>,
     canDeleteRequest: (MeetingRequest) -> Boolean,
-    onDeleteRequest: (MeetingRequest) -> Unit
+    onDeleteRequest: (MeetingRequest) -> Unit,
+    collapsible: Boolean = false,
+    initiallyExpanded: Boolean = true
 ) {
     val aermColors = LocalAermColors.current
+    var expanded by rememberSaveable(title, collapsible) { mutableStateOf(initiallyExpanded) }
+    val showContent = !collapsible || expanded
+
     Card(
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, aermColors.hairline)
+        border = BorderStroke(1.dp, aermColors.hairline),
+        modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            requests.forEachIndexed { idx, req ->
-                val decisionLabel = when (req.status) {
-                    "approved" -> "Approved"
-                    "rejected", "declined" -> "Declined"
-                    else -> "Pending"
-                }
-                val decisionTimestamp = (req.reviewedAt ?: req.updatedAt)?.toDate()?.time
-                val decisionTimeStr = remember(decisionTimestamp) {
-                    if (decisionTimestamp != null) formatDateTime(decisionTimestamp) else null
-                }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (collapsible) {
+                            Modifier
+                                .clickable { expanded = !expanded }
+                                .testTag("toggle_meeting_decisions_dropdown")
+                        } else Modifier
+                    ),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(req.subject, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Surface(
+                        color = aermColors.workspaceContainer,
+                        shape = MaterialTheme.shapes.small
+                    ) {
                         Text(
-                            "${req.teamName} • ${SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(req.scheduledAtEpochMs))}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = requests.size.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = aermColors.workspaceAccent,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                         )
-                        if (req.status != "pending") {
-                            val reviewer = req.reviewedByName.ifBlank { "Reviewer" }
-                            val auditText = if (decisionTimeStr != null) {
-                                "$decisionLabel by $reviewer • $decisionTimeStr"
-                            } else {
-                                "$decisionLabel by $reviewer"
-                            }
-                            Text(
-                                text = auditText,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Medium,
-                                color = if (req.status == "approved") aermColors.success else MaterialTheme.colorScheme.error
-                            )
-                        } else {
-                            val reqAt = req.createdAt?.toDate()?.time?.let { formatDateTime(it) }
-                            if (reqAt != null) {
+                    }
+                }
+                if (collapsible) {
+                    Icon(
+                        imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+            AnimatedVisibility(visible = showContent) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (collapsible) {
+                        HorizontalDivider(color = aermColors.hairline)
+                    }
+                    requests.forEachIndexed { idx, req ->
+                        val decisionLabel = when (req.status) {
+                            "approved" -> "Approved"
+                            "rejected", "declined" -> "Declined"
+                            else -> "Pending"
+                        }
+                        val decisionTimestamp = (req.reviewedAt ?: req.updatedAt)?.toDate()?.time
+                        val decisionTimeStr = remember(decisionTimestamp) {
+                            if (decisionTimestamp != null) formatDateTime(decisionTimestamp) else null
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "Requested on $reqAt",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    req.subject,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "${req.teamName} • ${SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(req.scheduledAtEpochMs))}",
+                                    style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (req.status != "pending") {
+                                    val reviewer = req.reviewedByName.ifBlank { "Reviewer" }
+                                    val auditText = if (decisionTimeStr != null) {
+                                        "$decisionLabel by $reviewer • $decisionTimeStr"
+                                    } else {
+                                        "$decisionLabel by $reviewer"
+                                    }
+                                    Text(
+                                        text = auditText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (req.status == "approved") aermColors.success else MaterialTheme.colorScheme.error
+                                    )
+                                } else {
+                                    val reqAt = req.createdAt?.toDate()?.time?.let { formatDateTime(it) }
+                                    if (reqAt != null) {
+                                        Text(
+                                            text = "Requested on $reqAt",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Surface(
+                                    color = when (req.status) {
+                                        "approved" -> aermColors.successContainer
+                                        "rejected", "declined" -> MaterialTheme.colorScheme.errorContainer
+                                        else -> aermColors.warningContainer
+                                    },
+                                    shape = MaterialTheme.shapes.small
+                                ) {
+                                    Text(
+                                        text = decisionLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = when (req.status) {
+                                            "approved" -> aermColors.success
+                                            "rejected", "declined" -> MaterialTheme.colorScheme.error
+                                            else -> aermColors.warning
+                                        },
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                                if (canDeleteRequest(req)) {
+                                    IconButton(
+                                        onClick = { onDeleteRequest(req) },
+                                        modifier = Modifier.size(48.dp).testTag("delete_meeting_req_${req.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.DeleteOutline,
+                                            contentDescription = "Delete meeting request ${req.subject}",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
                             }
                         }
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Surface(
-                            color = when (req.status) {
-                                "approved" -> aermColors.successContainer
-                                "rejected", "declined" -> MaterialTheme.colorScheme.errorContainer
-                                else -> aermColors.warningContainer
-                            },
-                            shape = MaterialTheme.shapes.small
-                        ) {
-                            Text(
-                                text = decisionLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = when (req.status) {
-                                    "approved" -> aermColors.success
-                                    "rejected", "declined" -> MaterialTheme.colorScheme.error
-                                    else -> aermColors.warning
-                                },
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                        if (canDeleteRequest(req)) {
-                            IconButton(
-                                onClick = { onDeleteRequest(req) },
-                                modifier = Modifier.size(48.dp).testTag("delete_meeting_req_${req.id}")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.DeleteOutline,
-                                    contentDescription = "Delete meeting request ${req.subject}",
-                                    tint = MaterialTheme.colorScheme.error
-                                )
-                            }
+                        if (idx < requests.lastIndex) {
+                            HorizontalDivider(color = aermColors.hairline)
                         }
                     }
-                }
-                if (idx < requests.lastIndex) {
-                    HorizontalDivider(color = aermColors.hairline)
                 }
             }
         }

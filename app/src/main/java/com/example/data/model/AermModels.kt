@@ -53,6 +53,19 @@ enum class MemberRole(val key: String, val label: String) {
     }
 }
 
+enum class AccountStatus(val key: String, val label: String) {
+    ACTIVE("active", "Active"),
+    INACTIVE("inactive", "Inactive"),
+    SUSPENDED("suspended", "Suspended");
+
+    companion object {
+        fun fromKey(key: String?): AccountStatus {
+            val clean = key?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.key == clean } ?: ACTIVE
+        }
+    }
+}
+
 enum class TaskStatus(val key: String, val label: String) {
     NOT_STARTED("not_started", "Not Started"),
     ONGOING("ongoing", "Ongoing"),
@@ -196,6 +209,8 @@ data class WorkspaceMembership(
     @get:PropertyName("isTechMember")
     @field:PropertyName("isTechMember")
     val isTechMember: Boolean = false,
+    val accountStatus: String = AccountStatus.ACTIVE.key,
+    val lastSeenAt: Timestamp? = null,
     val designation: String = "",
     val displayName: String = "",
     val photoBase64: String? = null,
@@ -204,6 +219,11 @@ data class WorkspaceMembership(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
+    fun accountStatusEnum(): AccountStatus = AccountStatus.fromKey(accountStatus)
+    fun isActiveAccount(): Boolean = accountStatusEnum() == AccountStatus.ACTIVE
+    fun isInactiveAccount(): Boolean = accountStatusEnum() == AccountStatus.INACTIVE
+    fun isSuspendedAccount(): Boolean = accountStatusEnum() == AccountStatus.SUSPENDED
+    fun canReceiveNotificationsAndEmails(): Boolean = !isSuspendedAccount()
     fun allTeamIds(): List<String> =
         (teamIds + listOf(teamId))
             .map { it.trim() }
@@ -497,6 +517,12 @@ data class WorkspaceAnnouncement(
     val authorUid: String = "",
     val authorName: String = "",
     val authorRole: String = MemberRole.ADMIN.key,
+    @get:PropertyName("isPriorityNotice")
+    @field:PropertyName("isPriorityNotice")
+    val isPriorityNotice: Boolean = false,
+    val targetMemberUids: List<String> = emptyList(),
+    val targetMemberNames: List<String> = emptyList(),
+    val seenByUids: List<String> = emptyList(),
     val fileName: String = "",
     val mimeType: String = "",
     val sizeBytes: Long = 0L,
@@ -508,6 +534,27 @@ data class WorkspaceAnnouncement(
         val createdMs = createdAt?.toDate()?.time ?: return false
         val updatedMs = updatedAt?.toDate()?.time ?: return false
         return updatedMs - createdMs > 60_000L
+    }
+
+    fun isSeenBy(uid: String): Boolean = uid.isNotBlank() && uid in seenByUids
+
+    fun isTargetedTo(uid: String, member: WorkspaceMembership?): Boolean {
+        if (uid.isBlank()) return false
+        return when (scope) {
+            "all_teams" -> true
+            "individual" -> uid in targetMemberUids
+            else -> member?.belongsToTeam(targetTeamId) == true
+        }
+    }
+
+    fun audienceDisplayLabel(): String = when (scope) {
+        "all_teams" -> "All Members"
+        "individual" -> {
+            if (targetMemberNames.isEmpty()) "Selected Member(s)"
+            else if (targetMemberNames.size <= 2) "Direct: ${targetMemberNames.joinToString(", ")}"
+            else "Direct: ${targetMemberNames.take(2).joinToString(", ")} +${targetMemberNames.size - 2}"
+        }
+        else -> targetTeamName.ifBlank { "Department" }
     }
 }
 

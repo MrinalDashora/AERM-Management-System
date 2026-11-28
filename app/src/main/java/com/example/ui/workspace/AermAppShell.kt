@@ -33,10 +33,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.BeachAccess
+import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.CheckCircle
@@ -46,7 +49,10 @@ import androidx.compose.material.icons.outlined.DynamicFeed
 import androidx.compose.material.icons.outlined.GroupAdd
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.PauseCircle
 import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.PriorityHigh
 import androidx.compose.material.icons.outlined.TaskAlt
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CalendarMonth
@@ -55,8 +61,11 @@ import androidx.compose.material.icons.rounded.DynamicFeed
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -73,10 +82,12 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -96,12 +107,17 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.core.AermNotificationManager
 import com.example.data.model.MemberRole
+import com.example.data.model.WorkspaceAnnouncement
 import com.example.data.model.WorkspaceNotification
 import com.example.ui.admin.AdminConsoleScreen
 import com.example.ui.admin.NotificationsAndOutboxScreen
@@ -145,6 +161,8 @@ fun AermAppShell(
     val notificationsState by viewModel.notificationsUiState.collectAsStateWithLifecycle()
     val banner by viewModel.banner.collectAsStateWithLifecycle()
     val mandatoryUpdateInfo by viewModel.mandatoryUpdateInfo.collectAsStateWithLifecycle()
+    val unseenPriorityNotices by viewModel.unseenPriorityNotices.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -162,12 +180,44 @@ fun AermAppShell(
         }
     }
 
+    // Track user Last Seen immediately on launch and whenever returning to foreground,
+    // and kick off a background notification sync check when moving to background.
+    LaunchedEffect(myMembership?.uid, myMembership?.accountStatus) {
+        val m = myMembership
+        if (m != null && !m.isSuspendedAccount()) {
+            viewModel.touchLastSeen(force = true)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, myMembership?.uid, myMembership?.accountStatus) {
+        val observer = LifecycleEventObserver { _, event ->
+            val suspended = myMembership?.isSuspendedAccount() == true
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    if (!suspended) {
+                        viewModel.touchLastSeen()
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    if (!suspended) {
+                        AermNotificationManager.triggerImmediateBackgroundCheck(context)
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val snackbarHostState = remember { SnackbarHostState() }
     var currentTab by rememberSaveable { mutableStateOf(WorkspaceTab.HOME) }
 
     val isOwner by viewModel.isGlobalOwner.collectAsStateWithLifecycle()
     val canControlMaintenance by viewModel.canControlMaintenanceMode.collectAsStateWithLifecycle()
     val effectiveRole by viewModel.effectiveRole.collectAsStateWithLifecycle()
+    val isSuspendedLocked = myMembership?.isSuspendedAccount() == true && !isOwner
+    val isInactiveLocked = myMembership?.isInactiveAccount() == true && !isOwner
     val maintenanceLocked = systemConfig?.maintenanceMode == true && !isOwner && !canControlMaintenance
 
     val unreadCount = remember(notificationsState) {
@@ -257,6 +307,14 @@ fun AermAppShell(
                     currentTab = WorkspaceTab.ADMIN
                 }
             } else null
+        )
+        return
+    }
+
+    if (isSuspendedLocked || isInactiveLocked) {
+        AccountStatusLockScreen(
+            isSuspended = isSuspendedLocked,
+            onSignOut = onSignOut
         )
         return
     }
@@ -543,6 +601,22 @@ fun AermAppShell(
                 )
             }
         }
+
+        // On-Screen Priority Notice Popup (mandatory acknowledgment so delivery & readership are tracked)
+        val activePriorityNotice = unseenPriorityNotices.firstOrNull()
+        if (activePriorityNotice != null) {
+            PriorityNoticePopupDialog(
+                notice = activePriorityNotice,
+                totalPending = unseenPriorityNotices.size,
+                onAcknowledge = { viewModel.acknowledgePriorityNotice(activePriorityNotice) },
+                onViewInNotices = {
+                    viewModel.acknowledgePriorityNotice(activePriorityNotice)
+                    viewModel.openFeedSubTab(FeedSubTab.NOTICES) { targetTab ->
+                        currentTab = targetTab
+                    }
+                }
+            )
+        }
     }
 }
 
@@ -554,10 +628,12 @@ private fun LiveHeadsUpNotificationBanner(
     onDismiss: () -> Unit
 ) {
     val aermColors = LocalAermColors.current
+    val isPriorityNotice = notification.type == "notice"
     val icon = when (notification.type) {
         "task" -> Icons.Outlined.TaskAlt
         "meeting", "meeting_request" -> Icons.Outlined.CalendarMonth
         "announcement" -> Icons.Outlined.Campaign
+        "notice" -> Icons.Outlined.PriorityHigh
         "leave_request" -> Icons.Outlined.BeachAccess
         "member_request" -> Icons.Outlined.GroupAdd
         else -> Icons.Outlined.Notifications
@@ -567,6 +643,7 @@ private fun LiveHeadsUpNotificationBanner(
         "meeting" -> "Meeting"
         "meeting_request" -> "Meeting Request"
         "announcement" -> "Announcement"
+        "notice" -> "Priority Notice"
         "leave_request" -> "Leave Request"
         "member_request" -> "Member Request"
         else -> "AERM Alert"
@@ -579,7 +656,10 @@ private fun LiveHeadsUpNotificationBanner(
     Card(
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.inverseSurface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)),
+        border = BorderStroke(
+            width = if (isPriorityNotice) 1.5.dp else 1.dp,
+            color = if (isPriorityNotice) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+        ),
         elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -594,7 +674,7 @@ private fun LiveHeadsUpNotificationBanner(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Surface(
-                color = MaterialTheme.colorScheme.primary,
+                color = if (isPriorityNotice) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                 shape = CircleShape,
                 modifier = Modifier.size(38.dp)
             ) {
@@ -602,7 +682,7 @@ private fun LiveHeadsUpNotificationBanner(
                     Icon(
                         imageVector = icon,
                         contentDescription = typeLabel,
-                        tint = MaterialTheme.colorScheme.onPrimary,
+                        tint = if (isPriorityNotice) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onPrimary,
                         modifier = Modifier.size(20.dp)
                     )
                 }
@@ -705,3 +785,179 @@ private fun MaintenanceLockScreen(
         }
     }
 }
+
+@Composable
+private fun AccountStatusLockScreen(
+    isSuspended: Boolean,
+    onSignOut: () -> Unit
+) {
+    val aermColors = LocalAermColors.current
+    Surface(
+        color = MaterialTheme.colorScheme.background,
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .testTag(if (isSuspended) "account_suspended_screen" else "account_inactive_screen")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(28.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = if (isSuspended) MaterialTheme.colorScheme.errorContainer else aermColors.warningContainer,
+                modifier = Modifier.size(76.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (isSuspended) Icons.Outlined.Block else Icons.Outlined.PauseCircle,
+                        contentDescription = if (isSuspended) "Account suspended" else "Account inactive",
+                        tint = if (isSuspended) MaterialTheme.colorScheme.error else aermColors.warning,
+                        modifier = Modifier.size(40.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(20.dp))
+            Text(
+                text = if (isSuspended) "Account Suspended" else "You're Inactive",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = if (isSuspended) {
+                    "Your AERM account has been suspended by the Owner. App access, notifications, and workspace emails are currently disabled. Please contact your Owner for assistance."
+                } else {
+                    "You're currently marked Inactive. Contact your Owner or Admin to reactivate your workspace access. You will still receive important AERM notifications and email updates."
+                },
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(24.dp))
+            OutlinedButton(
+                onClick = onSignOut,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("account_lock_sign_out_button")
+            ) {
+                Text("Sign Out")
+            }
+        }
+    }
+}
+
+@Composable
+private fun PriorityNoticePopupDialog(
+    notice: WorkspaceAnnouncement,
+    totalPending: Int,
+    onAcknowledge: () -> Unit,
+    onViewInNotices: () -> Unit
+) {
+    val postedAtLabel = remember(notice.createdAt) {
+        val ms = notice.createdAt?.toDate()?.time
+        if (ms != null) SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(ms))
+        else "Just now"
+    }
+
+    AlertDialog(
+        onDismissRequest = { /* Mandatory acknowledgment for priority notice */ },
+        icon = {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.errorContainer,
+                modifier = Modifier.size(48.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Outlined.NotificationsActive,
+                        contentDescription = "Priority notice",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+        },
+        title = {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = if (totalPending > 1) "PRIORITY NOTICE (1 OF $totalPending)" else "PRIORITY NOTICE",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.error
+                )
+                Text(
+                    text = notice.title,
+                    style = MaterialTheme.typography.titleLarge,
+                    textAlign = TextAlign.Center
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                    shape = MaterialTheme.shapes.small
+                ) {
+                    Text(
+                        text = "To: ${notice.audienceDisplayLabel()} • By ${notice.authorName}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+                Text(
+                    text = notice.body,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (notice.hasInlineAttachment && notice.fileName.isNotBlank()) {
+                    Text(
+                        text = "Attachment included: ${notice.fileName} (open in Notices tab)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Text(
+                    text = "Posted $postedAtLabel",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onAcknowledge,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("acknowledge_priority_notice_popup_button")
+            ) {
+                Text("Acknowledge & Got It")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onViewInNotices,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("view_priority_notice_in_tab_button")
+            ) {
+                Text("Open Notices")
+            }
+        }
+    )
+}
+

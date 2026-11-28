@@ -2892,6 +2892,206 @@ test("OTA Auto-Email Broadcast: app_update emailOutbox (up to 50 recipients) and
   );
 });
 
+test("Account Status RBAC (Active/Inactive/Suspended), self lastSeenAt tracking, and Priority Notices (individual targeting & seenByUids self-acknowledge)", async () => {
+  await seedOrganization();
+  const ts = pastTs();
+  const ADMIN_UID = "admin_status_uid_25";
+  const LEADER_UID = "leader_notice_uid_25";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const ws = db.collection("workspaces").doc("aerm_main");
+    await ws.update({
+      adminUids: [OWNER_UID, ADMIN_UID],
+      updatedAt: ts,
+    });
+    await ws.collection("memberships").doc(ADMIN_UID).set({
+      uid: ADMIN_UID,
+      workspaceId: "aerm_main",
+      memberIdDisplay: "AERM-ADM25",
+      memberIdNormalized: "AERM-ADM25",
+      teamId: "investigation",
+      teamName: "Investigation",
+      teamIds: ["investigation"],
+      teamNames: ["Investigation"],
+      role: "admin",
+      isTechMember: false,
+      designation: "Admin",
+      displayName: "Ops Admin",
+      email: "admin25@aerm.org",
+      accountStatus: "active",
+      allowedViewerUids: [OWNER_UID, ADMIN_UID, INV_MEMBER_UID, MEDIA_MEMBER_UID, LEADER_UID],
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    await ws.collection("memberships").doc(LEADER_UID).set({
+      uid: LEADER_UID,
+      workspaceId: "aerm_main",
+      memberIdDisplay: "AERM-LDR25",
+      memberIdNormalized: "AERM-LDR25",
+      teamId: "investigation",
+      teamName: "Investigation",
+      teamIds: ["investigation"],
+      teamNames: ["Investigation"],
+      role: "leader",
+      isTechMember: false,
+      designation: "Squad Leader",
+      displayName: "Leader 25",
+      email: "leader25@aerm.org",
+      accountStatus: "active",
+      allowedViewerUids: [OWNER_UID, ADMIN_UID, LEADER_UID],
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  });
+
+  const oDb = ownerDb();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const memberDb = testEnv.authenticatedContext(INV_MEMBER_UID).firestore();
+  const mediaDb = testEnv.authenticatedContext(MEDIA_MEMBER_UID).firestore();
+  const leaderDb = testEnv.authenticatedContext(LEADER_UID).firestore();
+  const ws = (db) => db.collection("workspaces").doc("aerm_main");
+
+  // 1. Member CAN self-update lastSeenAt, CANNOT self-change accountStatus
+  await assertSucceeds(
+    ws(memberDb).collection("memberships").doc(INV_MEMBER_UID).update({
+      lastSeenAt: pastTs(),
+      updatedAt: pastTs(),
+    })
+  );
+  await assertFails(
+    ws(memberDb).collection("memberships").doc(INV_MEMBER_UID).update({
+      accountStatus: "inactive",
+      updatedAt: pastTs(),
+    })
+  );
+
+  // 2. Admin CAN toggle member between active and inactive
+  await assertSucceeds(
+    ws(adminDb).collection("memberships").doc(INV_MEMBER_UID).update({
+      accountStatus: "inactive",
+      updatedAt: pastTs(),
+    })
+  );
+  await assertSucceeds(
+    ws(adminDb).collection("memberships").doc(INV_MEMBER_UID).update({
+      accountStatus: "active",
+      updatedAt: pastTs(),
+    })
+  );
+
+  // 3. Admin CANNOT suspend a member, and CANNOT modify Owner's status
+  await assertFails(
+    ws(adminDb).collection("memberships").doc(INV_MEMBER_UID).update({
+      accountStatus: "suspended",
+      updatedAt: pastTs(),
+    })
+  );
+  await assertFails(
+    ws(adminDb).collection("memberships").doc(OWNER_UID).update({
+      accountStatus: "inactive",
+      updatedAt: pastTs(),
+    })
+  );
+
+  // 4. Owner CAN suspend a member; Admin CANNOT reactivate a suspended member; Owner CAN reactivate
+  await assertSucceeds(
+    ws(oDb).collection("memberships").doc(INV_MEMBER_UID).update({
+      accountStatus: "suspended",
+      updatedAt: pastTs(),
+    })
+  );
+  await assertFails(
+    ws(adminDb).collection("memberships").doc(INV_MEMBER_UID).update({
+      accountStatus: "active",
+      updatedAt: pastTs(),
+    })
+  );
+  await assertSucceeds(
+    ws(oDb).collection("memberships").doc(INV_MEMBER_UID).update({
+      accountStatus: "active",
+      updatedAt: pastTs(),
+    })
+  );
+
+  // 5. Priority Notice targeted to specific individuals (INV_MEMBER_UID & LEADER_UID)
+  await assertSucceeds(
+    ws(adminDb).collection("announcements").doc("pnotice_indiv_1").set({
+      workspaceId: "aerm_main",
+      scope: "individual",
+      targetTeamId: "individual",
+      targetTeamName: "2 Selected Members",
+      title: "Urgent Shift Handover",
+      body: "Please confirm receipt before 6 PM.",
+      authorUid: ADMIN_UID,
+      authorName: "Ops Admin",
+      authorRole: "admin",
+      isPriorityNotice: true,
+      targetMemberUids: [INV_MEMBER_UID, LEADER_UID],
+      targetMemberNames: ["Rahul", "Leader 25"],
+      seenByUids: [ADMIN_UID],
+      fileName: "",
+      mimeType: "",
+      sizeBytes: 0,
+      hasInlineAttachment: false,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Targeted member & leader CAN query via whereArrayContains('targetMemberUids', uid)
+  const leaderNotices = await assertSucceeds(
+    ws(leaderDb).collection("announcements").where("targetMemberUids", "array-contains", LEADER_UID).get()
+  );
+  if (leaderNotices.size !== 1) {
+    throw new Error(`Expected 1 priority notice for leader, got ${leaderNotices.size}`);
+  }
+  // Unfiltered announcements list by Leader STILL FAILS
+  await assertFails(ws(leaderDb).collection("announcements").get());
+
+  // Untargeted member CANNOT read individual priority notice
+  await assertFails(ws(mediaDb).collection("announcements").doc("pnotice_indiv_1").get());
+
+  // Targeted member CAN self-acknowledge (append ONLY their own UID to seenByUids), CANNOT tamper title or remove existing readers
+  await assertSucceeds(
+    ws(memberDb).collection("announcements").doc("pnotice_indiv_1").update({
+      seenByUids: [ADMIN_UID, INV_MEMBER_UID],
+      updatedAt: pastTs(),
+    })
+  );
+  await assertFails(
+    ws(memberDb).collection("announcements").doc("pnotice_indiv_1").update({
+      title: "Tampered Notice",
+      seenByUids: [ADMIN_UID, INV_MEMBER_UID],
+      updatedAt: pastTs(),
+    })
+  );
+  await assertFails(
+    ws(memberDb).collection("announcements").doc("pnotice_indiv_1").update({
+      seenByUids: [INV_MEMBER_UID],
+      updatedAt: pastTs(),
+    })
+  );
+
+  // Admin CAN send 'notice' type notification and 'notice' emailOutbox
+  await assertSucceeds(
+    ws(adminDb).collection("notifications").doc("notif_pnotice_1").set({
+      workspaceId: "aerm_main",
+      recipientUid: LEADER_UID,
+      senderUid: ADMIN_UID,
+      teamId: "individual",
+      type: "notice",
+      title: "PRIORITY NOTICE: Urgent Shift Handover",
+      body: "Please confirm receipt before 6 PM.",
+      referenceId: "pnotice_indiv_1",
+      isRead: false,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+});
+
+
 
 
 

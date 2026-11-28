@@ -2,6 +2,7 @@ package com.example.ui.admin
 
 import android.content.Intent
 import android.net.Uri
+import android.text.format.DateUtils
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -85,6 +86,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.ui.text.input.KeyboardType
 import com.example.BuildConfig
+import com.example.data.model.AccountStatus
 import com.example.data.model.MemberJoinRequest
 import com.example.data.model.MemberRole
 import com.example.data.model.MemberSlot
@@ -691,191 +693,239 @@ fun AdminConsoleScreen(
                                 "Pending Member Requests (${pendingRequests.size})",
                                 style = MaterialTheme.typography.titleLarge
                             )
-                            pendingRequests.forEach { req ->
-                                Column(
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                            pendingRequests.forEachIndexed { idx, req ->
+                                val requestedTime = remember(req.createdAt) {
+                                    val ms = req.createdAt?.toDate()?.time
+                                    if (ms != null) {
+                                        SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(ms))
+                                    } else null
+                                }
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = aermColors.subtleSurface,
+                                    border = BorderStroke(1.dp, aermColors.hairline),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { inspectedJoinRequest = req }
+                                        .testTag("inspect_member_req_${req.id}")
                                 ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Surface(
-                                            shape = CircleShape,
-                                            color = MaterialTheme.colorScheme.primaryContainer,
-                                            modifier = Modifier
-                                                .size(48.dp)
-                                                .clickable { inspectedJoinRequest = req }
-                                                .testTag("inspect_member_req_${req.id}")
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
-                                            Box(contentAlignment = Alignment.Center) {
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = MaterialTheme.colorScheme.primaryContainer,
+                                                modifier = Modifier.size(40.dp)
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Icon(
+                                                        imageVector = Icons.Outlined.Person,
+                                                        contentDescription = "View details for ${req.assignedEmail}",
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                }
+                                            }
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                Text(
+                                                    text = req.assignedEmail.ifBlank { req.memberIdDisplay },
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "${req.teamName} • ${MemberRole.fromKey(req.requestedRole).label} • ${req.designation}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { pendingDeleteJoinRequest = req },
+                                                modifier = Modifier.size(48.dp).testTag("delete_member_req_${req.id}")
+                                            ) {
                                                 Icon(
-                                                    imageVector = Icons.Outlined.Person,
-                                                    contentDescription = "View details for ${req.assignedEmail}",
-                                                    tint = MaterialTheme.colorScheme.primary
+                                                    imageVector = Icons.Outlined.DeleteOutline,
+                                                    contentDescription = "Delete request ${req.memberIdDisplay}",
+                                                    tint = MaterialTheme.colorScheme.error
                                                 )
                                             }
                                         }
-                                        Column(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clickable { inspectedJoinRequest = req },
-                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            Text("${req.memberIdDisplay} • ${req.assignedEmail}", style = MaterialTheme.typography.titleMedium)
-                                            Text(
-                                                "${req.teamName} • ${MemberRole.fromKey(req.requestedRole).label} • ${req.designation}",
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                            val requestedTime = remember(req.createdAt) {
-                                                val ms = req.createdAt?.toDate()?.time
-                                                if (ms != null) {
-                                                    SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(ms))
-                                                } else null
+                                            AermIdBadge(req.memberIdDisplay)
+                                            AermStatusPill("Pending", aermColors.warningContainer, aermColors.warning)
+                                        }
+                                        Text(
+                                            text = if (requestedTime != null) {
+                                                "Requested by ${req.requestedByName} • $requestedTime"
+                                            } else {
+                                                "Requested by ${req.requestedByName}"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Button(
+                                                onClick = { viewModel.resolveMemberJoinRequest(req, approve = true) },
+                                                modifier = Modifier.weight(1f).height(48.dp).testTag("approve_request_${req.id}")
+                                            ) {
+                                                Text("Approve", maxLines = 1, softWrap = false)
                                             }
-                                            Text(
-                                                text = if (requestedTime != null) {
-                                                    "Requested by ${req.requestedByName} • $requestedTime"
-                                                } else {
-                                                    "Requested by ${req.requestedByName}"
-                                                },
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = { pendingDeleteJoinRequest = req },
-                                            modifier = Modifier.size(48.dp).testTag("delete_member_req_${req.id}")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.DeleteOutline,
-                                                contentDescription = "Delete request ${req.memberIdDisplay}",
-                                                tint = MaterialTheme.colorScheme.error
-                                            )
-                                        }
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Button(
-                                            onClick = { viewModel.resolveMemberJoinRequest(req, approve = true) },
-                                            modifier = Modifier.weight(1f).height(48.dp).testTag("approve_request_${req.id}")
-                                        ) {
-                                            Text("Approve & Invite")
-                                        }
-                                        OutlinedButton(
-                                            onClick = { viewModel.resolveMemberJoinRequest(req, approve = false) },
-                                            modifier = Modifier.weight(1f).height(48.dp).testTag("decline_request_${req.id}")
-                                        ) {
-                                            Text("Decline")
+                                            OutlinedButton(
+                                                onClick = { viewModel.resolveMemberJoinRequest(req, approve = false) },
+                                                modifier = Modifier.weight(1f).height(48.dp).testTag("decline_request_${req.id}")
+                                            ) {
+                                                Text("Decline", maxLines = 1, softWrap = false)
+                                            }
                                         }
                                     }
                                 }
-                                HorizontalDivider(color = aermColors.hairline)
                             }
                         }
                     }
                 }
 
                 if (isAdmin && resolvedRequests.isNotEmpty()) {
+                    var expandResolvedReq by rememberSaveable { mutableStateOf(false) }
                     Card(
                         shape = MaterialTheme.shapes.large,
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         border = BorderStroke(1.dp, aermColors.hairline),
                         modifier = Modifier.testTag("recent_member_request_decisions_card")
                     ) {
-                        Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(
-                                "Recent Member Request Decisions",
-                                style = MaterialTheme.typography.titleLarge
-                            )
-                            resolvedRequests.forEachIndexed { idx, req ->
-                                val isApproved = req.status == "approved"
-                                val statusLabel = if (isApproved) "Approved" else "Declined"
-                                val (pillBg, pillFg) = if (isApproved) {
-                                    aermColors.successContainer to aermColors.success
-                                } else {
-                                    MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.error
-                                }
-                                val decisionTime = remember(req.reviewedAt, req.updatedAt) {
-                                    val ms = (req.reviewedAt ?: req.updatedAt)?.toDate()?.time
-                                    if (ms != null) {
-                                        SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(ms))
-                                    } else null
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = aermColors.workspaceContainer,
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .clickable { inspectedJoinRequest = req }
-                                            .testTag("inspect_resolved_req_${req.id}")
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Person,
-                                                contentDescription = "View details for ${req.assignedEmail}",
-                                                tint = aermColors.workspaceAccent
-                                            )
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { expandResolvedReq = !expandResolvedReq },
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "Recent Request Decisions (${resolvedRequests.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = if (expandResolvedReq) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                    contentDescription = if (expandResolvedReq) "Collapse" else "Expand",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            AnimatedVisibility(visible = expandResolvedReq) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    resolvedRequests.forEach { req ->
+                                        val isApproved = req.status == "approved"
+                                        val statusLabel = if (isApproved) "Approved" else "Declined"
+                                        val (pillBg, pillFg) = if (isApproved) {
+                                            aermColors.successContainer to aermColors.success
+                                        } else {
+                                            MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.error
                                         }
-                                    }
-                                    Spacer(Modifier.width(10.dp))
-                                    Column(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clickable { inspectedJoinRequest = req },
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        Text(
-                                            "${req.memberIdDisplay} • ${req.assignedEmail}",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        Text(
-                                            "${req.teamName} • ${MemberRole.fromKey(req.requestedRole).label} • ${req.designation}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        val reviewer = req.reviewedByName.ifBlank { "Admin" }
-                                        Text(
-                                            text = if (decisionTime != null) {
-                                                "$statusLabel by $reviewer • $decisionTime"
-                                            } else {
-                                                "$statusLabel by $reviewer"
-                                            },
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Medium,
-                                            color = pillFg
-                                        )
-                                    }
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        AermStatusPill(
-                                            text = statusLabel,
-                                            containerColor = pillBg,
-                                            contentColor = pillFg
-                                        )
-                                        IconButton(
-                                            onClick = { pendingDeleteJoinRequest = req },
-                                            modifier = Modifier.size(48.dp).testTag("delete_resolved_req_${req.id}")
+                                        val decisionTime = remember(req.reviewedAt, req.updatedAt) {
+                                            val ms = (req.reviewedAt ?: req.updatedAt)?.toDate()?.time
+                                            if (ms != null) {
+                                                SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(ms))
+                                            } else null
+                                        }
+                                        Surface(
+                                            shape = MaterialTheme.shapes.medium,
+                                            color = aermColors.subtleSurface,
+                                            border = BorderStroke(1.dp, aermColors.hairline),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { inspectedJoinRequest = req }
+                                                .testTag("inspect_resolved_req_${req.id}")
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.DeleteOutline,
-                                                contentDescription = "Delete request ${req.memberIdDisplay}",
-                                                tint = MaterialTheme.colorScheme.error
-                                            )
+                                            Column(
+                                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                ) {
+                                                    Surface(
+                                                        shape = CircleShape,
+                                                        color = aermColors.workspaceContainer,
+                                                        modifier = Modifier.size(38.dp)
+                                                    ) {
+                                                        Box(contentAlignment = Alignment.Center) {
+                                                            Icon(
+                                                                imageVector = Icons.Outlined.Person,
+                                                                contentDescription = "View details for ${req.assignedEmail}",
+                                                                tint = aermColors.workspaceAccent,
+                                                                modifier = Modifier.size(18.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                        Text(
+                                                            text = req.assignedEmail.ifBlank { req.memberIdDisplay },
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = "${req.teamName} • ${MemberRole.fromKey(req.requestedRole).label} • ${req.designation}",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    IconButton(
+                                                        onClick = { pendingDeleteJoinRequest = req },
+                                                        modifier = Modifier.size(48.dp).testTag("delete_resolved_req_${req.id}")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Outlined.DeleteOutline,
+                                                            contentDescription = "Delete request ${req.memberIdDisplay}",
+                                                            tint = MaterialTheme.colorScheme.error
+                                                        )
+                                                    }
+                                                }
+                                                FlowRow(
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    AermIdBadge(req.memberIdDisplay)
+                                                    AermStatusPill(statusLabel, pillBg, pillFg)
+                                                }
+                                                val reviewer = req.reviewedByName.ifBlank { "Admin" }
+                                                Text(
+                                                    text = if (decisionTime != null) {
+                                                        "$statusLabel by $reviewer • $decisionTime"
+                                                    } else {
+                                                        "$statusLabel by $reviewer"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = pillFg
+                                                )
+                                            }
                                         }
                                     }
-                                }
-                                if (idx < resolvedRequests.lastIndex) {
-                                    HorizontalDivider(color = aermColors.hairline)
                                 }
                             }
                         }
@@ -1046,122 +1096,130 @@ fun AdminConsoleScreen(
                                 Text("Pending Invites (${pendingInvites.size})", style = MaterialTheme.typography.titleLarge)
                                 pendingInvites.forEach { slot ->
                                     val canModifySlot = isAdmin || (isCore && slot.createdByUid == viewModel.userId)
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    Surface(
+                                        shape = MaterialTheme.shapes.medium,
+                                        color = aermColors.subtleSurface,
+                                        border = BorderStroke(1.dp, aermColors.hairline),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { inspectedInviteSlot = slot }
+                                            .testTag("inspect_slot_${slot.memberIdNormalized}")
                                     ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Surface(
-                                                shape = CircleShape,
-                                                color = MaterialTheme.colorScheme.primaryContainer,
-                                                modifier = Modifier
-                                                    .size(48.dp)
-                                                    .clickable { inspectedInviteSlot = slot }
-                                                    .testTag("inspect_slot_${slot.memberIdNormalized}")
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                                             ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    Icon(
-                                                        imageVector = Icons.Outlined.Person,
-                                                        contentDescription = "View details for invite ${slot.memberIdDisplay}",
-                                                        tint = MaterialTheme.colorScheme.primary
+                                                Surface(
+                                                    shape = CircleShape,
+                                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                                    modifier = Modifier.size(40.dp)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            imageVector = Icons.Outlined.Person,
+                                                            contentDescription = "View details for invite ${slot.memberIdDisplay}",
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(20.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Column(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                                ) {
+                                                    Text(
+                                                        text = slot.assignedEmail?.takeIf { it.isNotBlank() } ?: slot.memberIdDisplay,
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = "${slot.teamName} • ${MemberRole.fromKey(slot.role).label} • ${slot.designation}",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
                                                     )
                                                 }
-                                            }
-                                            Spacer(Modifier.width(10.dp))
-                                            Column(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .clickable { inspectedInviteSlot = slot }
-                                            ) {
-                                                Text(
-                                                    text = slot.assignedEmail?.takeIf { it.isNotBlank() } ?: slot.memberIdDisplay,
-                                                    style = MaterialTheme.typography.titleMedium
-                                                )
-                                                Text(
-                                                    "ID: ${slot.memberIdDisplay} • ${slot.designation}",
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                                Text(
-                                                    "${slot.teamName} • ${MemberRole.fromKey(slot.role).label}",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(2.dp)
-                                            ) {
-                                                AermStatusPill("Waiting", aermColors.warningContainer, aermColors.warning)
                                                 if (canModifySlot) {
-                                                    IconButton(
-                                                        onClick = { editingSlot = slot },
-                                                        modifier = Modifier.size(48.dp).testTag("edit_slot_${slot.memberIdNormalized}")
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Outlined.Edit,
-                                                            contentDescription = "Edit invite ${slot.memberIdDisplay}",
-                                                            tint = MaterialTheme.colorScheme.primary
-                                                        )
-                                                    }
-                                                    IconButton(
-                                                        onClick = { pendingDeleteSlot = slot },
-                                                        modifier = Modifier.size(48.dp).testTag("delete_slot_${slot.memberIdNormalized}")
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Outlined.DeleteOutline,
-                                                            contentDescription = "Delete invite ${slot.memberIdDisplay}",
-                                                            tint = MaterialTheme.colorScheme.error
-                                                        )
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        IconButton(
+                                                            onClick = { editingSlot = slot },
+                                                            modifier = Modifier.size(44.dp).testTag("edit_slot_${slot.memberIdNormalized}")
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Outlined.Edit,
+                                                                contentDescription = "Edit invite ${slot.memberIdDisplay}",
+                                                                tint = MaterialTheme.colorScheme.primary
+                                                            )
+                                                        }
+                                                        IconButton(
+                                                            onClick = { pendingDeleteSlot = slot },
+                                                            modifier = Modifier.size(44.dp).testTag("delete_slot_${slot.memberIdNormalized}")
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Outlined.DeleteOutline,
+                                                                contentDescription = "Delete invite ${slot.memberIdDisplay}",
+                                                                tint = MaterialTheme.colorScheme.error
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            OutlinedButton(
-                                                onClick = {
-                                                    val shareText = viewModel.buildInviteShareText(slot)
-                                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                                        type = "text/plain"
-                                                        putExtra(Intent.EXTRA_SUBJECT, "Your AERM ID (${slot.memberIdDisplay}) & App Link")
-                                                        putExtra(Intent.EXTRA_TEXT, shareText)
-                                                    }
-                                                    runCatching {
-                                                        context.startActivity(Intent.createChooser(shareIntent, "Share Member Invite"))
-                                                    }
-                                                },
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(48.dp)
-                                                    .testTag("share_invite_${slot.memberIdNormalized}")
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
-                                                Icon(Icons.Rounded.Share, contentDescription = null)
-                                                Spacer(Modifier.width(6.dp))
-                                                Text("Share Details")
+                                                AermIdBadge(slot.memberIdDisplay)
+                                                AermStatusPill("Waiting to Join", aermColors.warningContainer, aermColors.warning)
                                             }
-                                            if (!slot.assignedEmail.isNullOrBlank()) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
                                                 OutlinedButton(
-                                                    onClick = { viewModel.resendMemberInvite(slot) },
+                                                    onClick = {
+                                                        val shareText = viewModel.buildInviteShareText(slot)
+                                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                            type = "text/plain"
+                                                            putExtra(Intent.EXTRA_SUBJECT, "Your AERM ID (${slot.memberIdDisplay}) & App Link")
+                                                            putExtra(Intent.EXTRA_TEXT, shareText)
+                                                        }
+                                                        runCatching {
+                                                            context.startActivity(Intent.createChooser(shareIntent, "Share Member Invite"))
+                                                        }
+                                                    },
                                                     modifier = Modifier
                                                         .weight(1f)
                                                         .height(48.dp)
-                                                        .testTag("resend_invite_${slot.memberIdNormalized}")
+                                                        .testTag("share_invite_${slot.memberIdNormalized}")
                                                 ) {
-                                                    Icon(Icons.Outlined.Email, contentDescription = null)
+                                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                                                     Spacer(Modifier.width(6.dp))
-                                                    Text("Resend Email")
+                                                    Text("Share", maxLines = 1, softWrap = false)
+                                                }
+                                                if (!slot.assignedEmail.isNullOrBlank()) {
+                                                    OutlinedButton(
+                                                        onClick = { viewModel.resendMemberInvite(slot) },
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .height(48.dp)
+                                                            .testTag("resend_invite_${slot.memberIdNormalized}")
+                                                    ) {
+                                                        Icon(Icons.Outlined.Email, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text("Resend", maxLines = 1, softWrap = false)
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                    HorizontalDivider(color = aermColors.hairline)
                                 }
                             }
                         }
@@ -1882,6 +1940,7 @@ fun AdminConsoleScreen(
                                         },
                                         onEditMember = { editingMember = member },
                                         onPromote = { role, tech -> viewModel.promoteMember(member.uid, role, tech) },
+                                        onUpdateAccountStatus = { status -> viewModel.updateMemberAccountStatus(member.uid, status) },
                                         onRemoveFromTeam = { tid -> viewModel.removeMemberFromTeam(member, tid) },
                                         onDeleteMember = { pendingDeleteMember = member }
                                     )
@@ -2684,6 +2743,7 @@ private fun MemberDirectoryRow(
     onInspectMember: () -> Unit,
     onEditMember: () -> Unit,
     onPromote: (MemberRole, Boolean) -> Unit,
+    onUpdateAccountStatus: (AccountStatus) -> Unit,
     onRemoveFromTeam: (String) -> Unit,
     onDeleteMember: () -> Unit
 ) {
@@ -2770,6 +2830,27 @@ private fun MemberDirectoryRow(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val lastSeenText = remember(member.lastSeenAt) {
+                        val ms = member.lastSeenAt?.toDate()?.time
+                        if (ms != null) {
+                            val rel = DateUtils.getRelativeTimeSpanString(
+                                ms,
+                                System.currentTimeMillis(),
+                                DateUtils.MINUTE_IN_MILLIS
+                            )
+                            val exact = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(ms))
+                            "Last seen: $rel ($exact)"
+                        } else {
+                            "Last seen: Not active yet"
+                        }
+                    }
+                    Text(
+                        text = lastSeenText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2802,7 +2883,7 @@ private fun MemberDirectoryRow(
                 }
             }
 
-            // Row 2: Unbroken Monospace AERM ID + Semantic Role Badge + Team Chips
+            // Row 2: Unbroken Monospace AERM ID + Semantic Role Badge + Account Status + Team Chips
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2814,6 +2895,11 @@ private fun MemberDirectoryRow(
                         role = resolvedRole,
                         isTech = member.isTechMember
                     )
+                }
+                when (member.accountStatusEnum()) {
+                    AccountStatus.INACTIVE -> AermStatusPill("Inactive", aermColors.warningContainer, aermColors.warning)
+                    AccountStatus.SUSPENDED -> AermStatusPill("Suspended", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.error)
+                    AccountStatus.ACTIVE -> Unit
                 }
                 memberTeamIds.forEachIndexed { idx, tid ->
                     val tName = memberTeamNames.getOrElse(idx) { tid }
@@ -2875,7 +2961,56 @@ private fun MemberDirectoryRow(
                 }
             }
 
-            // Row 3: Collapsible Quick Role Tray (keeps Directory clean and scannable!)
+            // Row 3: Account Status Control (Owner: Active/Inactive/Suspend; Admin: Active/Inactive only)
+            if (canEditRoles && !isMemberOwner) {
+                HorizontalDivider(color = aermColors.hairline)
+                val currentStatus = member.accountStatusEnum()
+                val adminBlockedBySuspension = !isCurrentUserOwner && currentStatus == AccountStatus.SUSPENDED
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = if (isCurrentUserOwner) "Account Status (Owner Control)" else "Account Status (Admin Control)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (adminBlockedBySuspension) {
+                        Text(
+                            text = "Suspended by Owner — only the Organization Owner can reactivate this account.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    } else {
+                        val allowedStatuses = if (isCurrentUserOwner) {
+                            listOf(AccountStatus.ACTIVE, AccountStatus.INACTIVE, AccountStatus.SUSPENDED)
+                        } else {
+                            listOf(AccountStatus.ACTIVE, AccountStatus.INACTIVE)
+                        }
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            allowedStatuses.forEachIndexed { idx, statusOption ->
+                                val selected = currentStatus == statusOption
+                                SegmentedButton(
+                                    selected = selected,
+                                    onClick = {
+                                        if (!selected) onUpdateAccountStatus(statusOption)
+                                    },
+                                    shape = SegmentedButtonDefaults.itemShape(idx, allowedStatuses.size),
+                                    modifier = Modifier.testTag("status_${member.memberIdNormalized}_${statusOption.key}")
+                                ) {
+                                    Text(
+                                        text = if (statusOption == AccountStatus.SUSPENDED) "Suspend" else statusOption.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Row 4: Collapsible Quick Role Tray (keeps Directory clean and scannable!)
             if (canEditRoles) {
                 HorizontalDivider(color = aermColors.hairline)
                 Row(

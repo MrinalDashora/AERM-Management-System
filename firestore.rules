@@ -219,9 +219,100 @@ service cloud.firestore {
         data.teamId == prev.teamId &&
         (!('teamRoles' in data) || (('teamRoles' in prev) && data.teamRoles == prev.teamRoles)) &&
         (!('isTechMember' in prev) ? data.isTechMember == false : data.isTechMember == prev.isTechMember) &&
+        (!('accountStatus' in prev) ? (!('accountStatus' in data) || data.accountStatus == 'active') : (('accountStatus' in data) && data.accountStatus == prev.accountStatus)) &&
         (!('email' in prev) || data.email == prev.email) &&
-        data.diff(prev).addedKeys().hasOnly(['displayName', 'photoBase64', 'teamIds', 'teamNames', 'isTechMember', 'createdAt', 'updatedAt']) &&
-        data.diff(prev).changedKeys().hasOnly(['displayName', 'photoBase64', 'updatedAt']);
+        (!('teamIds' in prev) || data.teamIds == prev.teamIds) &&
+        (!('teamNames' in prev) || data.teamNames == prev.teamNames) &&
+        data.diff(prev).affectedKeys().hasOnly(['displayName', 'photoBase64', 'teamIds', 'teamNames', 'isTechMember', 'lastSeenAt', 'createdAt', 'updatedAt']);
+    }
+
+    function canAdminUpdateMembership(wsId, memberUid, data, prev) {
+      return (isGlobalOwner() && (
+          prev.role != 'owner' ||
+          !('accountStatus' in data) ||
+          data.accountStatus == 'active'
+        )) || (
+          isWorkspaceMember(wsId) &&
+          memberRole(wsId) in ['owner', 'admin'] && (
+            (prev.role == 'owner' && data.role == 'owner' &&
+              (!('accountStatus' in data) || data.accountStatus == 'active')) ||
+            (prev.role != 'owner' && data.role != 'owner' &&
+              (request.auth.uid != memberUid || data.role == prev.role) &&
+              (!('accountStatus' in prev) || prev.accountStatus != 'suspended') &&
+              (!('accountStatus' in data) || data.accountStatus in ['active', 'inactive']))
+          )
+        );
+    }
+
+    function canUpdateMembership(wsId, memberUid, data, prev) {
+      return (request.auth.uid == memberUid &&
+          ('lastSeenAt' in data) &&
+          (!('lastSeenAt' in prev) || data.lastSeenAt != prev.lastSeenAt) &&
+          data.diff(prev).affectedKeys().hasOnly(['lastSeenAt', 'updatedAt']) &&
+          data.lastSeenAt is timestamp &&
+          data.updatedAt is timestamp) || (
+          (!('createdAt' in prev) || !(prev.createdAt is timestamp) || data.createdAt == prev.createdAt) &&
+          (!('uid' in prev) || data.uid == prev.uid) &&
+          (!('workspaceId' in prev) || data.workspaceId == prev.workspaceId) && (
+            (request.auth.uid == memberUid && (
+              isSelfProfileUpdate(data, prev) ||
+              (data.role != 'owner' &&
+                (!('accountStatus' in data) || data.accountStatus == 'active') &&
+                matchesMemberSlot(wsId, data))
+            )) ||
+            canAdminUpdateMembership(wsId, memberUid, data, prev)
+          ) &&
+          isValidWorkspaceMembership(data, wsId, memberUid)
+        );
+    }
+
+    function canReadAnnouncementDoc(wsId, ann) {
+      return isWorkspaceAdminOrOwner(wsId) ||
+        isWorkspaceCore(wsId) ||
+        (isWorkspaceMember(wsId) && (
+          (('targetMemberUids' in ann) && ann.targetMemberUids is list && (request.auth.uid in ann.targetMemberUids)) ||
+          (('isPriorityNotice' in ann) && ann.isPriorityNotice == true && (
+            ann.targetTeamId == 'all' ||
+            inMemberTeam(wsId, ann.targetTeamId)
+          )) ||
+          ((!('isPriorityNotice' in ann) || ann.isPriorityNotice == false) && (
+            (ann.targetTeamId == 'all' && memberRole(wsId) in ['team_head', 'member']) ||
+            (inMemberTeam(wsId, ann.targetTeamId) && memberRoleForTeam(wsId, ann.targetTeamId) in ['team_head', 'member'])
+          ))
+        ));
+    }
+
+    function canUpdateAnnouncement(wsId, data, prev) {
+      return (prev.authorUid == request.auth.uid &&
+          data.authorUid == prev.authorUid &&
+          (!('createdAt' in prev) || !(prev.createdAt is timestamp) || data.createdAt == prev.createdAt) && (
+            isGlobalOwner() ||
+            (isWorkspaceMember(wsId) && (
+              memberRole(wsId) in ['owner', 'admin', 'core'] ||
+              (prev.scope == 'individual' && memberRole(wsId) == 'team_head') ||
+              (inMemberTeam(wsId, prev.targetTeamId) && memberRoleForTeam(wsId, prev.targetTeamId) == 'team_head')
+            ))
+          ) &&
+          isValidAnnouncement(data, wsId)) || (
+          ('seenByUids' in data) &&
+          data.seenByUids is list &&
+          data.seenByUids.size() <= 200 &&
+          (request.auth.uid in data.seenByUids) &&
+          data.title == prev.title &&
+          data.body == prev.body &&
+          (!('seenByUids' in prev) || data.seenByUids.hasAll(prev.seenByUids)) &&
+          data.seenByUids.size() <= ((!('seenByUids' in prev) ? 0 : prev.seenByUids.size()) + 1) &&
+          data.updatedAt is timestamp &&
+          data.diff(prev).affectedKeys().hasOnly(['seenByUids', 'updatedAt']) && (
+            isGlobalOwner() ||
+            (isWorkspaceMember(wsId) && (
+              (('targetMemberUids' in prev) && prev.targetMemberUids is list && (request.auth.uid in prev.targetMemberUids)) ||
+              prev.targetTeamId == 'all' ||
+              inMemberTeam(wsId, prev.targetTeamId) ||
+              memberRole(wsId) in ['owner', 'admin', 'core']
+            ))
+          )
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -299,27 +390,29 @@ service cloud.firestore {
 
     function isValidWorkspaceMembership(data, wsId, memberUid) {
       return data.keys().hasAll(['uid', 'workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'role', 'isTechMember', 'designation', 'displayName', 'email', 'allowedViewerUids', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'teamIds', 'teamNames', 'teamRoles', 'role', 'isTechMember', 'designation', 'displayName', 'photoBase64', 'email', 'allowedViewerUids', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'teamIds', 'teamNames', 'teamRoles', 'role', 'isTechMember', 'accountStatus', 'lastSeenAt', 'designation', 'displayName', 'photoBase64', 'email', 'allowedViewerUids', 'createdAt', 'updatedAt']) &&
         data.uid == memberUid &&
         data.workspaceId == wsId &&
-        isValidDisplayMemberId(data.memberIdDisplay) &&
-        isValidNormalizedMemberId(data.memberIdNormalized) &&
-        isStringBounded(data.teamId, 1, 60) &&
-        isStringBounded(data.teamName, 1, 80) &&
-        (!('teamIds' in data) || isStringListBounded(data.teamIds, 10)) &&
-        (!('teamNames' in data) || isStringListBounded(data.teamNames, 10)) &&
+        data.memberIdDisplay is string && data.memberIdDisplay.size() >= 2 && data.memberIdDisplay.size() <= 40 &&
+        data.memberIdNormalized is string && data.memberIdNormalized.size() >= 2 && data.memberIdNormalized.size() <= 40 &&
+        data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 60 &&
+        data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 80 &&
+        (!('teamIds' in data) || (data.teamIds is list && data.teamIds.size() <= 10)) &&
+        (!('teamNames' in data) || (data.teamNames is list && data.teamNames.size() <= 10)) &&
         (!('teamIds' in data) || !('teamNames' in data) || data.teamIds.size() == data.teamNames.size()) &&
         (!('teamRoles' in data) || (data.teamRoles is map && data.teamRoles.size() <= 10)) &&
-        isValidRole(data.role) &&
+        data.role in ['owner', 'admin', 'core', 'team_head', 'leader', 'member'] &&
         data.isTechMember is bool &&
-        isStringBounded(data.designation, 1, 100) &&
-        isStringBounded(data.displayName, 1, 100) &&
-        (!('photoBase64' in data) || data.photoBase64 == null || isStringBounded(data.photoBase64, 0, 260000)) &&
-        isStringBounded(data.email, 3, 120) &&
-        isStringListBounded(data.allowedViewerUids, 200) &&
+        (!('accountStatus' in data) || data.accountStatus in ['active', 'inactive', 'suspended']) &&
+        (!('lastSeenAt' in data) || data.lastSeenAt == null || data.lastSeenAt is timestamp) &&
+        data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 100 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        (!('photoBase64' in data) || data.photoBase64 == null || (data.photoBase64 is string && data.photoBase64.size() <= 260000)) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        data.allowedViewerUids is list && data.allowedViewerUids.size() <= 200 &&
         (memberUid in data.allowedViewerUids) &&
-        isValidTimestamp(data.createdAt) &&
-        isValidTimestamp(data.updatedAt);
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
     }
 
     function isValidMemberPrivatePii(data, wsId, memberUid) {
@@ -487,7 +580,7 @@ service cloud.firestore {
         isStringBounded(data.recipientUid, 1, 128) &&
         isStringBounded(data.senderUid, 1, 128) &&
         isStringBounded(data.teamId, 1, 60) &&
-        data.type in ['task', 'meeting', 'meeting_request', 'announcement', 'member_request', 'leave_request', 'security', 'system'] &&
+        data.type in ['task', 'meeting', 'meeting_request', 'announcement', 'notice', 'member_request', 'leave_request', 'security', 'system'] &&
         isStringBounded(data.title, 1, 140) &&
         isStringBounded(data.body, 1, 600) &&
         isStringBounded(data.referenceId, 0, 128) &&
@@ -573,22 +666,27 @@ service cloud.firestore {
 
     function isValidAnnouncement(data, wsId) {
       return data.keys().hasAll(['workspaceId', 'title', 'body', 'scope', 'targetTeamId', 'targetTeamName', 'authorUid', 'authorName', 'authorRole', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['workspaceId', 'title', 'body', 'scope', 'targetTeamId', 'targetTeamName', 'authorUid', 'authorName', 'authorRole', 'fileName', 'mimeType', 'sizeBytes', 'hasInlineAttachment', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'title', 'body', 'scope', 'targetTeamId', 'targetTeamName', 'authorUid', 'authorName', 'authorRole', 'isPriorityNotice', 'targetMemberUids', 'targetMemberNames', 'seenByUids', 'fileName', 'mimeType', 'sizeBytes', 'hasInlineAttachment', 'createdAt', 'updatedAt']) &&
         data.workspaceId == wsId &&
-        isStringBounded(data.title, 1, 140) &&
-        isStringBounded(data.body, 1, 2000) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 2000 &&
         ((data.scope == 'all_teams' && data.targetTeamId == 'all') ||
-          (data.scope == 'specific_team' && isStringBounded(data.targetTeamId, 1, 60) && data.targetTeamId != 'all')) &&
-        isStringBounded(data.targetTeamName, 1, 80) &&
-        isStringBounded(data.authorUid, 1, 128) &&
-        isStringBounded(data.authorName, 1, 100) &&
-        isValidRole(data.authorRole) &&
-        (!('fileName' in data) || isStringBounded(data.fileName, 0, 200)) &&
-        (!('mimeType' in data) || isStringBounded(data.mimeType, 0, 120)) &&
+          (data.scope == 'specific_team' && data.targetTeamId is string && data.targetTeamId.size() >= 1 && data.targetTeamId.size() <= 60 && data.targetTeamId != 'all' && data.targetTeamId != 'individual') ||
+          (data.scope == 'individual' && data.targetTeamId == 'individual' && ('targetMemberUids' in data) && data.targetMemberUids is list && data.targetMemberUids.size() >= 1 && data.targetMemberUids.size() <= 200)) &&
+        data.targetTeamName is string && data.targetTeamName.size() >= 1 && data.targetTeamName.size() <= 120 &&
+        data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
+        data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 100 &&
+        data.authorRole in ['owner', 'admin', 'core', 'team_head', 'leader', 'member'] &&
+        (!('isPriorityNotice' in data) || data.isPriorityNotice is bool) &&
+        (!('targetMemberUids' in data) || (data.targetMemberUids is list && data.targetMemberUids.size() <= 200)) &&
+        (!('targetMemberNames' in data) || (data.targetMemberNames is list && data.targetMemberNames.size() <= 200)) &&
+        (!('seenByUids' in data) || (data.seenByUids is list && data.seenByUids.size() <= 200)) &&
+        (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 200)) &&
+        (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 120)) &&
         (!('sizeBytes' in data) || (data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 700000)) &&
         (!('hasInlineAttachment' in data) || data.hasInlineAttachment is bool) &&
-        isValidTimestamp(data.createdAt) &&
-        isValidTimestamp(data.updatedAt);
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
     }
 
     function isValidOtpChallenge(data) {
@@ -615,7 +713,7 @@ service cloud.firestore {
         isStringListBounded(data.recipientEmails, 50) &&
         isStringBounded(data.subject, 1, 200) &&
         isStringBounded(data.body, 1, 5000) &&
-        data.category in ['invite', 'welcome', 'task', 'meeting', 'otp', 'password_reset', 'app_update'] &&
+        data.category in ['invite', 'welcome', 'task', 'meeting', 'otp', 'password_reset', 'app_update', 'notice'] &&
         data.deliveryStatus in ['sent', 'preview_only', 'failed'] &&
         (!('errorDetail' in data) || data.errorDetail == null || isStringBounded(data.errorDetail, 0, 500)) &&
         isValidTimestamp(data.createdAt) &&
@@ -793,20 +891,7 @@ service cloud.firestore {
         allow update: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(memberUid) &&
-          isValidWorkspaceMembership(incoming(), workspaceId, memberUid) &&
-          (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
-          (!('uid' in existing()) || incoming().uid == existing().uid) &&
-          (!('workspaceId' in existing()) || incoming().workspaceId == existing().workspaceId) && (
-            (request.auth.uid == memberUid && (
-              isSelfProfileUpdate(incoming(), existing()) ||
-              (incoming().role != 'owner' && matchesMemberSlot(workspaceId, incoming()))
-            )) ||
-            (isWorkspaceAdminOrOwner(workspaceId) && (
-              isGlobalOwner() ||
-              (existing().role == 'owner' && incoming().role == 'owner') ||
-              (existing().role != 'owner' && incoming().role != 'owner' && (request.auth.uid != memberUid || incoming().role == existing().role))
-            ))
-          );
+          canUpdateMembership(workspaceId, memberUid, request.resource.data, resource.data);
 
         allow delete: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
@@ -1315,18 +1400,13 @@ service cloud.firestore {
           );
       }
 
-      // 3j. Announcements (Admin & Core = All, Head = Own dept, Leader = No, Member = View only)
+      // 3j. Announcements & Priority Notices
       match /announcements/{announcementId} {
         allow get: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(announcementId) && (
-            isWorkspaceAdminOrOwner(workspaceId) ||
-            isWorkspaceCore(workspaceId) ||
-            (isWorkspaceMember(workspaceId) && (
-              resource == null ||
-              (existing().targetTeamId == 'all' && memberRole(workspaceId) in ['team_head', 'member']) ||
-              (inMemberTeam(workspaceId, existing().targetTeamId) && memberRoleForTeam(workspaceId, existing().targetTeamId) in ['team_head', 'member'])
-            ))
+            resource == null ||
+            canReadAnnouncementDoc(workspaceId, existing())
           );
 
         allow list: if isSignedIn() &&
@@ -1334,6 +1414,7 @@ service cloud.firestore {
             isWorkspaceAdminOrOwner(workspaceId) ||
             isWorkspaceCore(workspaceId) ||
             (isWorkspaceMember(workspaceId) && (
+              (request.auth.uid in resource.data.targetMemberUids) ||
               (resource.data.targetTeamId == 'all' && memberRole(workspaceId) in ['team_head', 'member']) ||
               (inMemberTeam(workspaceId, resource.data.targetTeamId) && memberRoleForTeam(workspaceId, resource.data.targetTeamId) in ['team_head', 'member'])
             ))
@@ -1346,28 +1427,26 @@ service cloud.firestore {
             isWorkspaceAdminOrOwner(workspaceId) ||
             (incoming().authorUid == request.auth.uid && (
               isWorkspaceCore(workspaceId) ||
-              (isWorkspaceTeamHead(workspaceId, incoming().targetTeamId) && incoming().scope == 'specific_team')
+              (isWorkspaceTeamHead(workspaceId, incoming().targetTeamId) && incoming().scope == 'specific_team') ||
+              (('isPriorityNotice' in incoming()) && incoming().isPriorityNotice == true && incoming().scope == 'individual' && isWorkspaceMember(workspaceId) && memberRole(workspaceId) == 'team_head')
             ))
           );
 
-        // Author-only edit: ONLY the user who created the announcement may edit it.
+        // Author-only edit OR recipient self-acknowledge (append own UID to seenByUids).
         allow update: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(announcementId) &&
-          isValidAnnouncement(incoming(), workspaceId) &&
-          (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
-          incoming().authorUid == existing().authorUid &&
-          existing().authorUid == request.auth.uid && (
-            isWorkspaceAdminOrOwner(workspaceId) ||
-            isWorkspaceCore(workspaceId) ||
-            isWorkspaceTeamHead(workspaceId, existing().targetTeamId)
-          );
+          canUpdateAnnouncement(workspaceId, request.resource.data, resource.data);
 
         allow delete: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           isValidId(announcementId) && (
             isWorkspaceAdminOrOwner(workspaceId) ||
-            (existing().authorUid == request.auth.uid && (isWorkspaceCore(workspaceId) || isWorkspaceTeamHead(workspaceId, existing().targetTeamId)))
+            (existing().authorUid == request.auth.uid && (
+              isWorkspaceCore(workspaceId) ||
+              isWorkspaceTeamHead(workspaceId, existing().targetTeamId) ||
+              (existing().scope == 'individual' && memberRole(workspaceId) == 'team_head')
+            ))
           );
 
         match /attachment/{docId} {
@@ -1378,12 +1457,8 @@ service cloud.firestore {
               isWorkspaceAdminOrOwner(workspaceId) ||
               isWorkspaceCore(workspaceId) ||
               (isWorkspaceMember(workspaceId) &&
-                exists(/databases/$(database)/documents/workspaces/$(workspaceId)/announcements/$(announcementId)) && (
-                  (get(/databases/$(database)/documents/workspaces/$(workspaceId)/announcements/$(announcementId)).data.targetTeamId == 'all' &&
-                    memberRole(workspaceId) in ['team_head', 'member']) ||
-                  (inMemberTeam(workspaceId, get(/databases/$(database)/documents/workspaces/$(workspaceId)/announcements/$(announcementId)).data.targetTeamId) &&
-                    memberRoleForTeam(workspaceId, get(/databases/$(database)/documents/workspaces/$(workspaceId)/announcements/$(announcementId)).data.targetTeamId) in ['team_head', 'member'])
-                ))
+                exists(/databases/$(database)/documents/workspaces/$(workspaceId)/announcements/$(announcementId)) &&
+                canReadAnnouncementDoc(workspaceId, get(/databases/$(database)/documents/workspaces/$(workspaceId)/announcements/$(announcementId)).data))
             );
 
           allow list: if isSignedIn() &&

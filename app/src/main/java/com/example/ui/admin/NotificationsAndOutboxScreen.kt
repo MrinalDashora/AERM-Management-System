@@ -1,11 +1,17 @@
 package com.example.ui.admin
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -43,10 +49,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.AermNotificationManager
 import com.example.data.model.EmailOutboxRecord
 import com.example.data.model.WorkspaceNotification
 import com.example.ui.theme.LocalAermColors
@@ -54,12 +63,14 @@ import com.example.ui.workspace.UiState
 import com.example.ui.workspace.WorkspaceTab
 import com.example.ui.workspace.WorkspaceViewModel
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NotificationsAndOutboxScreen(
     viewModel: WorkspaceViewModel,
     onNavigateTab: (WorkspaceTab) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val notificationsState by viewModel.notificationsUiState.collectAsStateWithLifecycle()
     val emailOutbox by viewModel.emailOutbox.collectAsStateWithLifecycle()
     val tabIndexState = rememberSaveable { mutableIntStateOf(0) }
@@ -87,6 +98,78 @@ fun NotificationsAndOutboxScreen(
             }
 
             if (tabIndexState.intValue == 0) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = LocalAermColors.current.subtleSurface,
+                    border = BorderStroke(1.dp, LocalAermColors.current.hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Closed-App Background Alerts",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "For instant notifications even when AERM is closed, set Battery to Unrestricted and allow High-Priority Alerts.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                            }
+                                        } else {
+                                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                                data = Uri.parse("package:${context.packageName}")
+                                            }
+                                        }
+                                        context.startActivity(intent)
+                                    }
+                                },
+                                modifier = Modifier.testTag("open_notif_settings_button")
+                            ) {
+                                Text("Alert Settings", style = MaterialTheme.typography.labelMedium)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                        } else {
+                                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                                data = Uri.parse("package:${context.packageName}")
+                                            }
+                                        }
+                                        context.startActivity(intent)
+                                    }
+                                },
+                                modifier = Modifier.testTag("open_battery_settings_button")
+                            ) {
+                                Text("Battery Unrestricted", style = MaterialTheme.typography.labelMedium)
+                            }
+                            TextButton(
+                                onClick = {
+                                    AermNotificationManager.ensureBackgroundNotificationSync(context)
+                                    AermNotificationManager.triggerImmediateBackgroundCheck(context)
+                                },
+                                modifier = Modifier.testTag("sync_background_alerts_button")
+                            ) {
+                                Text("Sync Now", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
                 when (val state = notificationsState) {
                     UiState.Loading -> {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

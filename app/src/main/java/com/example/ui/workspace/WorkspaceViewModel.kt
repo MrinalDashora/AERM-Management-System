@@ -18,6 +18,7 @@ import com.example.core.OtaUpdateManager
 import com.example.core.SessionPreferences
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.example.data.model.AccountStatus
 import com.example.data.model.AttendanceRecord
 import com.example.data.model.AttendanceStatus
 import com.example.data.model.DepartmentInfo
@@ -89,9 +90,10 @@ data class BannerMessage(
 )
 
 enum class FeedSubTab(val label: String) {
-    WORK_FEED("Live Stream"),
-    ANNOUNCEMENTS("Announcements"),
-    ATTENDANCE("Attendance")
+    WORK_FEED("Stream"),
+    ANNOUNCEMENTS("Announce"),
+    NOTICES("Notices"),
+    ATTENDANCE("Leave")
 }
 
 enum class HomeTaskFilter {
@@ -423,7 +425,24 @@ class WorkspaceViewModel(
             ).asUiState("announcements")
         }
     }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, UiState.Loading)
+
+    val unseenPriorityNotices: StateFlow<List<WorkspaceAnnouncement>> = combine(
+        announcementsUiState,
+        myMembership,
+        isGlobalOwner
+    ) { annState, membership, isOwner ->
+        if (membership?.isInactiveAccount() == true || membership?.isSuspendedAccount() == true) {
+            return@combine emptyList()
+        }
+        val list = (annState as? UiState.Success)?.data ?: return@combine emptyList()
+        list.filter { ann ->
+            ann.isPriorityNotice &&
+                ann.authorUid != currentUserId &&
+                !ann.isSeenBy(currentUserId) &&
+                (currentUserId in ann.targetMemberUids || ann.isTargetedTo(currentUserId, membership) || isOwner)
+        }.sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val attendanceUiState: StateFlow<UiState<List<AttendanceRecord>>> = combine(
         _activeWorkspaceId,
@@ -583,13 +602,22 @@ class WorkspaceViewModel(
                 _mandatoryUpdateInfo.value = OtaUpdateManager.checkForMandatoryUpdate(sys)
             }
         }
+        // Enforce Suspended vs Active/Inactive background notification rules
         if (appContext != null) {
             AermNotificationManager.ensureChannels(appContext)
-            AermNotificationManager.ensureBackgroundNotificationSync(appContext)
+            viewModelScope.launch {
+                myMembership.collect { membership ->
+                    if (membership?.isSuspendedAccount() == true) {
+                        AermNotificationManager.cancelAllBackgroundWork(appContext)
+                    } else if (membership != null) {
+                        AermNotificationManager.ensureBackgroundNotificationSync(appContext)
+                    }
+                }
+            }
             // Keep 24h & 12h task deadline WorkManager reminders synced
             viewModelScope.launch {
                 tasksUiState.collect { state ->
-                    if (state is UiState.Success) {
+                    if (state is UiState.Success && myMembership.value?.isSuspendedAccount() != true) {
                         AermNotificationManager.syncTaskDeadlineReminders(appContext, state.data, currentUserId)
                     }
                 }
@@ -597,7 +625,7 @@ class WorkspaceViewModel(
             // Keep 30-min meeting WorkManager reminders synced
             viewModelScope.launch {
                 meetingsUiState.collect { state ->
-                    if (state is UiState.Success) {
+                    if (state is UiState.Success && myMembership.value?.isSuspendedAccount() != true) {
                         AermNotificationManager.syncMeetingReminders(appContext, state.data, currentUserId)
                     }
                 }
@@ -607,6 +635,7 @@ class WorkspaceViewModel(
                 val deliveredLocal = mutableSetOf<String>()
                 var initializedFromStore = false
                 notificationsUiState.collect { state ->
+                    if (myMembership.value?.isSuspendedAccount() == true) return@collect
                     if (state is UiState.Success) {
                         val unread = state.data.filter { !it.isRead && it.id.isNotBlank() }
                         if (!initializedFromStore) {
@@ -626,6 +655,7 @@ class WorkspaceViewModel(
                         if (unseen.isNotEmpty()) {
                             unseen.forEach { notif ->
                                 val channelId = when (notif.type) {
+                                    "notice" -> AermNotificationManager.CHANNEL_PRIORITY_NOTICES
                                     "meeting", "meeting_request" -> AermNotificationManager.CHANNEL_MEETING_REMINDERS
                                     else -> AermNotificationManager.CHANNEL_ALERTS
                                 }
@@ -644,6 +674,20 @@ class WorkspaceViewModel(
                     }
                 }
             }
+        }
+    }
+
+    private var lastSeenTouchEpochMs: Long = 0L
+
+    fun touchLastSeen(force: Boolean = false) {
+        val membership = myMembership.value ?: return
+        if (!membership.isActiveAccount()) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSeenTouchEpochMs < 120_000L) return
+        lastSeenTouchEpochMs = now
+        val ws = _activeWorkspaceId.value
+        viewModelScope.launch {
+            repository.touchMemberLastSeen(ws.id)
         }
     }
 
@@ -814,6 +858,13 @@ class WorkspaceViewModel(
                 }
                 onNavigateTab(WorkspaceTab.FEED)
             }
+            "notice" -> {
+                _pendingFeedSubTab.value = FeedSubTab.NOTICES
+                if (refId.isNotEmpty()) {
+                    _pendingOpenAnnouncementId.value = refId
+                }
+                onNavigateTab(WorkspaceTab.FEED)
+            }
             "member_request" -> {
                 _pendingAdminFocus.value = refId.ifEmpty { "requests" }
                 onNavigateTab(WorkspaceTab.ADMIN)
@@ -924,7 +975,11 @@ class WorkspaceViewModel(
             )
 
             // Draft & send task email asynchronously so UI confirms immediately
-            val recipientEmails = teamMembers.map { it.email }.filter { it.contains("@") }.distinct()
+            val recipientEmails = teamMembers
+                .filter { it.canReceiveNotificationsAndEmails() }
+                .map { it.email }
+                .filter { it.contains("@") }
+                .distinct()
             val deadlineStr = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault())
                 .format(Date(deadlineEpochMs))
             viewModelScope.launch {
@@ -1463,7 +1518,11 @@ class WorkspaceViewModel(
             } else ""
             postBanner("Meeting '$subject' scheduled for $teamsLabel$extraInviteSuffix.")
 
-            val recipientEmails = recipients.map { it.email }.filter { it.contains("@") }.distinct()
+            val recipientEmails = recipients
+                .filter { it.canReceiveNotificationsAndEmails() }
+                .map { it.email }
+                .filter { it.contains("@") }
+                .distinct()
             val formattedTime = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault())
                 .format(Date(scheduledAtEpochMs))
 
@@ -1972,6 +2031,38 @@ class WorkspaceViewModel(
         }
     }
 
+    fun updateMemberAccountStatus(targetUid: String, newStatus: AccountStatus) {
+        if (!hasAdminAccess()) {
+            postBanner("Only Admins or the Owner can change member account status.", isError = true)
+            return
+        }
+        val isOwner = hasOwnerAccess()
+        if (!isOwner && newStatus == AccountStatus.SUSPENDED) {
+            postBanner("Only the Organization Owner can suspend accounts.", isError = true)
+            return
+        }
+        val targetMember = memberships.value.firstOrNull { it.uid == targetUid }
+        if (!isOwner && targetMember?.isSuspendedAccount() == true) {
+            postBanner("Only the Organization Owner can reactivate a suspended account.", isError = true)
+            return
+        }
+        val ws = _activeWorkspaceId.value
+        viewModelScope.launch {
+            val res = repository.updateMemberAccountStatus(ws.id, targetUid, newStatus)
+            if (res.isSuccess) {
+                val targetName = targetMember?.displayName?.ifBlank { "Member" } ?: "Member"
+                val detail = when (newStatus) {
+                    AccountStatus.ACTIVE -> "$targetName is now Active (full app access restored)."
+                    AccountStatus.INACTIVE -> "$targetName is now Inactive (app locked; still receives alerts & emails)."
+                    AccountStatus.SUSPENDED -> "$targetName is now Suspended (no access, no alerts, no emails)."
+                }
+                postBanner(detail)
+            } else {
+                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Failed to update account status.", isError = true)
+            }
+        }
+    }
+
     fun addTeam(teamName: String, onSuccess: () -> Unit = {}) {
         if (!hasAdminAccess()) {
             postBanner("Only Admins can add departments or teams.", isError = true)
@@ -2319,7 +2410,10 @@ class WorkspaceViewModel(
         scope: String,
         targetTeamId: String,
         targetTeamName: String,
-        attachmentUri: Uri? = null
+        attachmentUri: Uri? = null,
+        isPriorityNotice: Boolean = false,
+        targetMemberUids: List<String> = emptyList(),
+        targetMemberNames: List<String> = emptyList()
     ) {
         val role = effectiveRole.value
         val membership = myMembership.value
@@ -2327,18 +2421,26 @@ class WorkspaceViewModel(
         val isHeadOfTarget = membership?.isHeadOfTeam(targetTeamId) == true
         val headTeams = membership?.headTeamIds().orEmpty()
         if (!canAll && headTeams.isEmpty()) {
-            postBanner("Only Admin, Core, or a Team Head can post announcements.", isError = true)
+            postBanner("Only Admin, Core, or a Team Head can post announcements or notices.", isError = true)
             return
         }
-        val effectiveScope = if (canAll) scope else "specific_team"
-        if (!canAll && !isHeadOfTarget) {
-            postBanner("You can post team announcements only in departments where you are Team Head.", isError = true)
+        val effectiveScope = when {
+            canAll -> scope
+            isPriorityNotice && scope == "individual" -> "individual"
+            else -> "specific_team"
+        }
+        if (!canAll && effectiveScope == "specific_team" && !isHeadOfTarget) {
+            postBanner("You can post team updates only in departments where you are Team Head.", isError = true)
+            return
+        }
+        if (effectiveScope == "individual" && targetMemberUids.isEmpty()) {
+            postBanner("Select at least one member for an individual priority notice.", isError = true)
             return
         }
         val effectiveTeamId = targetTeamId
         val effectiveTeamName = targetTeamName
         if (title.isBlank() || body.isBlank()) {
-            postBanner("Announcement title and message are required.", isError = true)
+            postBanner("Title and message are required.", isError = true)
             return
         }
         val actorName = (membership?.displayName ?: _userAccount.value?.displayName ?: "Admin").ifBlank { "Admin" }
@@ -2376,6 +2478,9 @@ class WorkspaceViewModel(
                 authorName = actorName,
                 authorRole = role,
                 recipients = allMembers,
+                isPriorityNotice = isPriorityNotice,
+                targetMemberUids = targetMemberUids,
+                targetMemberNames = targetMemberNames,
                 attachmentFileName = fileName,
                 attachmentMimeType = mimeType,
                 attachmentSizeBytes = sizeBytes,
@@ -2383,10 +2488,27 @@ class WorkspaceViewModel(
             )
             if (res.isSuccess) {
                 val suffix = if (fileName.isNotBlank()) " with attachment '$fileName'" else ""
-                postBanner("Published announcement$suffix to ${if (effectiveScope == "all_teams") "All Teams" else effectiveTeamName}.")
+                val audienceLabel = when (effectiveScope) {
+                    "all_teams" -> "All Members"
+                    "individual" -> "${targetMemberUids.size} selected member(s)"
+                    else -> effectiveTeamName
+                }
+                val label = if (isPriorityNotice) "priority notice" else "announcement"
+                postBanner("Published $label$suffix to $audienceLabel.")
             } else {
-                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Failed to post announcement.", isError = true)
+                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Failed to publish.", isError = true)
             }
+        }
+    }
+
+    fun acknowledgePriorityNotice(notice: WorkspaceAnnouncement) {
+        val ws = _activeWorkspaceId.value
+        viewModelScope.launch {
+            repository.acknowledgePriorityNotice(ws.id, notice.id)
+            // Also mark any matching workspace notification read cleanly
+            val notifs = (notificationsUiState.value as? UiState.Success)?.data.orEmpty()
+            notifs.filter { !it.isRead && it.type == "notice" && it.referenceId == notice.id }
+                .forEach { repository.markNotificationRead(ws.id, it.id) }
         }
     }
 
@@ -2564,10 +2686,12 @@ class WorkspaceViewModel(
             ?: "AERM Admin"
 
         val allEmails = buildList {
-            memberships.value.forEach { m ->
-                val e = m.email.trim()
-                if (e.contains("@")) add(e)
-            }
+            memberships.value
+                .filter { it.canReceiveNotificationsAndEmails() }
+                .forEach { m ->
+                    val e = m.email.trim()
+                    if (e.contains("@")) add(e)
+                }
             val ownerEmail = systemConfig.value?.ownerEmail?.trim().orEmpty()
             if (ownerEmail.contains("@")) add(ownerEmail)
         }.distinctBy { it.lowercase() }

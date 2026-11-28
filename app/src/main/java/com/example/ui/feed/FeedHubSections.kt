@@ -41,13 +41,17 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Today
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -60,6 +64,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -93,12 +100,16 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AnnouncementsTabContent(
     announcementsState: UiState<List<WorkspaceAnnouncement>>,
     effectiveRole: MemberRole,
     currentUserId: String,
     highlightedAnnouncementId: String?,
+    isNoticesMode: Boolean = false,
+    memberships: List<WorkspaceMembership> = emptyList(),
+    onAcknowledgeNotice: (WorkspaceAnnouncement) -> Unit = {},
     onEditAnnouncement: (WorkspaceAnnouncement) -> Unit,
     onDeleteAnnouncement: (WorkspaceAnnouncement) -> Unit,
     onOpenAttachment: (WorkspaceAnnouncement) -> Unit
@@ -106,6 +117,7 @@ internal fun AnnouncementsTabContent(
     val aermColors = LocalAermColors.current
     val context = LocalContext.current
     var pendingDeleteAnnouncement by remember { mutableStateOf<WorkspaceAnnouncement?>(null) }
+    var inspectingReadersNotice by remember { mutableStateOf<WorkspaceAnnouncement?>(null) }
 
     when (announcementsState) {
         UiState.Loading -> {
@@ -130,13 +142,18 @@ internal fun AnnouncementsTabContent(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Icon(
-                            Icons.Outlined.Campaign,
+                            imageVector = if (isNoticesMode) Icons.Outlined.NotificationsActive else Icons.Outlined.Campaign,
                             contentDescription = null,
                             modifier = Modifier.size(44.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = if (isNoticesMode) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Text("No announcements yet", style = MaterialTheme.typography.titleLarge)
-                        val hint = if (effectiveRole == MemberRole.MEMBER) {
+                        Text(
+                            text = if (isNoticesMode) "No priority notices yet" else "No announcements yet",
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                        val hint = if (isNoticesMode) {
+                            "Priority notices for all members, your department, or specifically addressed to you pop up on-screen and are archived here."
+                        } else if (effectiveRole == MemberRole.MEMBER) {
                             "Org-wide and department updates from Admin, Core, or your Head will appear here."
                         } else {
                             "Tap 'Post Announcement' to publish an org-wide or department update."
@@ -150,12 +167,16 @@ internal fun AnnouncementsTabContent(
                 }
             } else {
                 LazyColumn(
-                    modifier = Modifier.fillMaxSize().testTag("announcements_list"),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag(if (isNoticesMode) "priority_notices_list" else "announcements_list"),
                     contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 96.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(list, key = { it.id }) { ann ->
                         val isHighlighted = highlightedAnnouncementId == ann.id
+                        val isPriority = ann.isPriorityNotice
+                        val isSeenByMe = ann.isSeenBy(currentUserId)
                         // Strict author-only edit: ONLY the user who posted the announcement can edit it.
                         val canEdit = ann.authorUid == currentUserId
                         val canDelete = effectiveRole in listOf(MemberRole.OWNER, MemberRole.ADMIN) ||
@@ -184,19 +205,32 @@ internal fun AnnouncementsTabContent(
                                 } else null
                             } else null
                         }
+                        val targetedMembers = remember(ann, memberships) {
+                            resolveTargetedMembersForNotice(ann, memberships)
+                        }
+                        val seenCount = remember(ann.seenByUids, targetedMembers) {
+                            val seenSet = ann.seenByUids.toSet()
+                            if (targetedMembers.isEmpty()) seenSet.size
+                            else targetedMembers.count { it.uid in seenSet || it.uid == ann.authorUid }
+                        }
 
                         Card(
                             shape = MaterialTheme.shapes.large,
                             colors = CardDefaults.cardColors(
-                                containerColor = if (isHighlighted) {
-                                    aermColors.workspaceContainer.copy(alpha = 0.35f)
-                                } else {
-                                    MaterialTheme.colorScheme.surface
+                                containerColor = when {
+                                    isHighlighted -> aermColors.workspaceContainer.copy(alpha = 0.35f)
+                                    isPriority && !isSeenByMe && ann.authorUid != currentUserId ->
+                                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.18f)
+                                    else -> MaterialTheme.colorScheme.surface
                                 }
                             ),
                             border = BorderStroke(
-                                width = if (isHighlighted) 2.dp else 1.dp,
-                                color = if (isHighlighted) MaterialTheme.colorScheme.primary else aermColors.hairline
+                                width = if (isHighlighted || (isPriority && !isSeenByMe && ann.authorUid != currentUserId)) 1.5.dp else 1.dp,
+                                color = when {
+                                    isHighlighted -> MaterialTheme.colorScheme.primary
+                                    isPriority -> MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
+                                    else -> aermColors.hairline
+                                }
                             ),
                             modifier = Modifier.fillMaxWidth().testTag("announcement_card_${ann.id}")
                         ) {
@@ -209,17 +243,32 @@ internal fun AnnouncementsTabContent(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Surface(
-                                        color = aermColors.workspaceContainer,
-                                        shape = MaterialTheme.shapes.small
+                                    FlowRow(
+                                        modifier = Modifier.weight(1f),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Text(
-                                            text = if (ann.scope == "all_teams") "All Teams" else ann.targetTeamName,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = aermColors.workspaceAccent,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                        )
+                                        if (isPriority) {
+                                            AermStatusPill(
+                                                text = "PRIORITY NOTICE",
+                                                containerColor = MaterialTheme.colorScheme.errorContainer,
+                                                contentColor = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                        Surface(
+                                            color = aermColors.workspaceContainer,
+                                            shape = MaterialTheme.shapes.small
+                                        ) {
+                                            Text(
+                                                text = ann.audienceDisplayLabel(),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = aermColors.workspaceAccent,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
                                     }
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
@@ -239,7 +288,7 @@ internal fun AnnouncementsTabContent(
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Outlined.Edit,
-                                                    contentDescription = "Edit announcement ${ann.title}",
+                                                    contentDescription = "Edit ${if (isPriority) "notice" else "announcement"} ${ann.title}",
                                                     tint = MaterialTheme.colorScheme.primary
                                                 )
                                             }
@@ -253,7 +302,7 @@ internal fun AnnouncementsTabContent(
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Outlined.DeleteOutline,
-                                                    contentDescription = "Delete announcement ${ann.title}",
+                                                    contentDescription = "Delete ${if (isPriority) "notice" else "announcement"} ${ann.title}",
                                                     tint = MaterialTheme.colorScheme.error
                                                 )
                                             }
@@ -318,6 +367,70 @@ internal fun AnnouncementsTabContent(
                                     }
                                 }
 
+                                if (isPriority) {
+                                    if (!isSeenByMe && ann.authorUid != currentUserId) {
+                                        Button(
+                                            onClick = { onAcknowledgeNotice(ann) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(48.dp)
+                                                .testTag("acknowledge_notice_card_${ann.id}")
+                                        ) {
+                                            Icon(Icons.Outlined.CheckCircleOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Acknowledge Notice")
+                                        }
+                                    }
+                                    Surface(
+                                        shape = MaterialTheme.shapes.medium,
+                                        color = aermColors.subtleSurface,
+                                        border = BorderStroke(1.dp, aermColors.hairline),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { inspectingReadersNotice = ann }
+                                            .testTag("inspect_notice_readers_${ann.id}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Visibility,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Text(
+                                                    text = if (targetedMembers.isNotEmpty()) {
+                                                        "Seen by $seenCount / ${targetedMembers.size} • View Readers & Last Seen"
+                                                    } else {
+                                                        "Seen by $seenCount member(s) • View Details"
+                                                    },
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            if (isSeenByMe || ann.authorUid == currentUserId) {
+                                                AermStatusPill(
+                                                    text = "Seen",
+                                                    containerColor = aermColors.successContainer,
+                                                    contentColor = aermColors.success
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
                                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
                                         text = "Posted by ${ann.authorName} (${MemberRole.fromKey(ann.authorRole).label})",
@@ -349,8 +462,8 @@ internal fun AnnouncementsTabContent(
     pendingDeleteAnnouncement?.let { target ->
         AlertDialog(
             onDismissRequest = { pendingDeleteAnnouncement = null },
-            title = { Text("Delete Announcement?") },
-            text = { Text("Remove '${target.title}' from Announcements?") },
+            title = { Text(if (target.isPriorityNotice) "Delete Priority Notice?" else "Delete Announcement?") },
+            text = { Text("Remove '${target.title}' permanently?") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -369,19 +482,174 @@ internal fun AnnouncementsTabContent(
             }
         )
     }
+
+    inspectingReadersNotice?.let { notice ->
+        NoticeReadersDialog(
+            notice = notice,
+            memberships = memberships,
+            onDismiss = { inspectingReadersNotice = null }
+        )
+    }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private fun resolveTargetedMembersForNotice(
+    notice: WorkspaceAnnouncement,
+    memberships: List<WorkspaceMembership>
+): List<WorkspaceMembership> {
+    val activeReachable = memberships.filter { it.canReceiveNotificationsAndEmails() }
+    val explicitUids = notice.targetMemberUids.toSet()
+    val matched = when {
+        notice.scope == "individual" && explicitUids.isNotEmpty() ->
+            activeReachable.filter { it.uid in explicitUids }
+        explicitUids.isNotEmpty() ->
+            activeReachable.filter { it.uid in explicitUids }
+        notice.scope == "all_teams" -> activeReachable
+        else -> activeReachable.filter { it.belongsToTeam(notice.targetTeamId) }
+    }
+    return matched.sortedBy { it.displayName.lowercase() }
+}
+
+@Composable
+private fun NoticeReadersDialog(
+    notice: WorkspaceAnnouncement,
+    memberships: List<WorkspaceMembership>,
+    onDismiss: () -> Unit
+) {
+    val aermColors = LocalAermColors.current
+    val targeted = remember(notice, memberships) {
+        resolveTargetedMembersForNotice(notice, memberships)
+    }
+    val seenSet = remember(notice.seenByUids, notice.authorUid) {
+        notice.seenByUids.toSet() + notice.authorUid
+    }
+    val seenCount = targeted.count { it.uid in seenSet }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Readers & Last Seen", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    text = "$seenCount of ${targeted.size} acknowledged • ${notice.audienceDisplayLabel()}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (targeted.isEmpty()) {
+                    Text(
+                        text = "No recipient status available yet.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    targeted.forEach { member ->
+                        val hasSeen = member.uid in seenSet
+                        val lastSeenText = remember(member.lastSeenAt) {
+                            val ms = member.lastSeenAt?.toDate()?.time
+                            if (ms != null) {
+                                val rel = DateUtils.getRelativeTimeSpanString(
+                                    ms,
+                                    System.currentTimeMillis(),
+                                    DateUtils.MINUTE_IN_MILLIS
+                                ).toString()
+                                val exact = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(ms))
+                                "Last seen $rel ($exact)"
+                            } else {
+                                "Last seen: Not recorded yet"
+                            }
+                        }
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = aermColors.subtleSurface,
+                            border = BorderStroke(1.dp, aermColors.hairline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                AermAvatar(
+                                    name = member.displayName,
+                                    photoBase64 = member.photoBase64,
+                                    size = 34.dp
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = member.displayName.ifBlank { member.memberIdDisplay },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${member.memberIdDisplay} • ${member.roleEnum().label}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = lastSeenText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                AermStatusPill(
+                                    text = if (hasSeen) "Seen" else "Pending",
+                                    containerColor = if (hasSeen) aermColors.successContainer else aermColors.warningContainer,
+                                    contentColor = if (hasSeen) aermColors.success else aermColors.warning
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.height(48.dp)) {
+                Text("Close")
+            }
+        }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun PostAnnouncementModalSheet(
     effectiveRole: MemberRole,
     myMembership: WorkspaceMembership?,
     teams: List<TeamDescriptor>,
+    memberships: List<WorkspaceMembership> = emptyList(),
     isAiPolishing: Boolean,
+    defaultPriorityNotice: Boolean = false,
     initialAnnouncement: WorkspaceAnnouncement? = null,
     onPolishBody: (String, String, (String) -> Unit) -> Unit,
     onDismiss: () -> Unit,
-    onPublish: (title: String, body: String, scope: String, teamId: String, teamName: String, attachmentUri: Uri?) -> Unit
+    onPublish: (
+        title: String,
+        body: String,
+        scope: String,
+        teamId: String,
+        teamName: String,
+        attachmentUri: Uri?,
+        isPriorityNotice: Boolean,
+        targetMemberUids: List<String>,
+        targetMemberNames: List<String>
+    ) -> Unit
 ) {
     val context = LocalContext.current
     val aermColors = LocalAermColors.current
@@ -389,6 +657,15 @@ internal fun PostAnnouncementModalSheet(
     val canPickAllTeams = effectiveRole in listOf(MemberRole.OWNER, MemberRole.ADMIN, MemberRole.CORE)
     val scopedTeams = remember(teams, canPickAllTeams, myMembership) {
         if (canPickAllTeams) teams else teams.filter { myMembership?.isHeadOfTeam(it.id) == true }
+    }
+    val selectableMembers = remember(memberships) {
+        memberships
+            .filter { it.canReceiveNotificationsAndEmails() }
+            .sortedBy { it.displayName.lowercase() }
+    }
+
+    var isPriorityNotice by rememberSaveable(initialAnnouncement?.id, defaultPriorityNotice) {
+        mutableStateOf(initialAnnouncement?.isPriorityNotice ?: defaultPriorityNotice)
     }
     var title by rememberSaveable(initialAnnouncement?.id) { mutableStateOf(initialAnnouncement?.title.orEmpty()) }
     var body by rememberSaveable(initialAnnouncement?.id) { mutableStateOf(initialAnnouncement?.body.orEmpty()) }
@@ -399,10 +676,14 @@ internal fun PostAnnouncementModalSheet(
     }
     var selectedTeamId by rememberSaveable(initialAnnouncement?.id) {
         mutableStateOf(
-            initialAnnouncement?.targetTeamId?.takeIf { it.isNotBlank() && it != "all" }
+            initialAnnouncement?.targetTeamId?.takeIf { it.isNotBlank() && it != "all" && it != "individual" }
                 ?: scopedTeams.firstOrNull()?.id.orEmpty()
         )
     }
+    var selectedMemberUids by remember(initialAnnouncement?.id) {
+        mutableStateOf(initialAnnouncement?.targetMemberUids?.toSet() ?: emptySet())
+    }
+    var memberSearchQuery by rememberSaveable { mutableStateOf("") }
     var teamDropdownExpanded by remember { mutableStateOf(false) }
     var selectedAttachmentUri by remember { mutableStateOf<Uri?>(null) }
     var selectedAttachmentName by remember { mutableStateOf<String?>(null) }
@@ -427,6 +708,16 @@ internal fun PostAnnouncementModalSheet(
     val resolvedTeamId = resolvedTeam?.id.orEmpty()
     val resolvedTeamName = resolvedTeam?.name ?: "No Department Created"
 
+    val filteredMembers = remember(selectableMembers, memberSearchQuery) {
+        val q = memberSearchQuery.trim().lowercase()
+        if (q.isBlank()) selectableMembers
+        else selectableMembers.filter {
+            it.displayName.lowercase().contains(q) ||
+                it.memberIdDisplay.lowercase().contains(q) ||
+                it.primaryTeamDisplay().lowercase().contains(q)
+        }
+    }
+
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -436,14 +727,59 @@ internal fun PostAnnouncementModalSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = if (isEditing) "Edit Announcement" else "Post Announcement",
+                text = when {
+                    isEditing && isPriorityNotice -> "Edit Priority Notice"
+                    isEditing -> "Edit Announcement"
+                    isPriorityNotice -> "Post Priority Notice"
+                    else -> "Post Announcement"
+                },
                 style = MaterialTheme.typography.headlineMedium
             )
+
+            if (!isEditing) {
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SegmentedButton(
+                        selected = !isPriorityNotice,
+                        onClick = {
+                            isPriorityNotice = false
+                            if (scope == "individual") {
+                                scope = if (canPickAllTeams) "all_teams" else "specific_team"
+                            }
+                        },
+                        shape = SegmentedButtonDefaults.itemShape(0, 2),
+                        modifier = Modifier.testTag("toggle_regular_announcement")
+                    ) {
+                        Text("Announcement", maxLines = 1, softWrap = false)
+                    }
+                    SegmentedButton(
+                        selected = isPriorityNotice,
+                        onClick = { isPriorityNotice = true },
+                        shape = SegmentedButtonDefaults.itemShape(1, 2),
+                        modifier = Modifier.testTag("toggle_priority_notice")
+                    ) {
+                        Text("Priority Notice", maxLines = 1, softWrap = false)
+                    }
+                }
+                if (isPriorityNotice) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Priority Notices appear as an on-screen popup + high-priority alert and track who acknowledged them with Last Seen.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            }
 
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it },
-                label = { Text("Announcement Title") },
+                label = { Text(if (isPriorityNotice) "Notice Title" else "Announcement Title") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("announcement_title_input")
             )
@@ -514,7 +850,7 @@ internal fun PostAnnouncementModalSheet(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "Will be uploaded with announcement",
+                                    text = "Will be uploaded with ${if (isPriorityNotice) "notice" else "announcement"}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -538,20 +874,38 @@ internal fun PostAnnouncementModalSheet(
             }
 
             Text("Audience", style = MaterialTheme.typography.titleMedium)
-            if (canPickAllTeams) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (canPickAllTeams) {
                     FilterChip(
                         selected = scope == "all_teams",
                         onClick = { scope = "all_teams" },
-                        label = { Text("All Teams") },
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        label = { Text("All Members") },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("audience_all_chip")
                     )
+                }
+                if (scopedTeams.isNotEmpty()) {
                     FilterChip(
                         selected = scope == "specific_team",
                         onClick = { scope = "specific_team" },
-                        enabled = scopedTeams.isNotEmpty(),
-                        label = { Text("Specific Department") },
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        label = { Text("Department") },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("audience_team_chip")
+                    )
+                }
+                if (isPriorityNotice && !isEditing) {
+                    FilterChip(
+                        selected = scope == "individual",
+                        onClick = { scope = "individual" },
+                        enabled = selectableMembers.isNotEmpty(),
+                        label = {
+                            Text(
+                                if (selectedMemberUids.isEmpty()) "Individual(s)"
+                                else "Individual (${selectedMemberUids.size})"
+                            )
+                        },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("audience_individual_chip")
                     )
                 }
             }
@@ -593,24 +947,175 @@ internal fun PostAnnouncementModalSheet(
                 }
             }
 
+            if (scope == "individual" && !isEditing) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Select Recipients (${selectedMemberUids.size} selected)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(
+                                onClick = { selectedMemberUids = selectableMembers.map { it.uid }.toSet() },
+                                modifier = Modifier.defaultMinSize(minHeight = 40.dp)
+                            ) {
+                                Text("Select All")
+                            }
+                            if (selectedMemberUids.isNotEmpty()) {
+                                TextButton(
+                                    onClick = { selectedMemberUids = emptySet() },
+                                    modifier = Modifier.defaultMinSize(minHeight = 40.dp)
+                                ) {
+                                    Text("Clear")
+                                }
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = memberSearchQuery,
+                        onValueChange = { memberSearchQuery = it },
+                        placeholder = { Text("Search member name, ID, or team") },
+                        leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("notice_member_search_input")
+                    )
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = aermColors.subtleSurface,
+                        border = BorderStroke(1.dp, aermColors.hairline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (filteredMembers.isEmpty()) {
+                                Text(
+                                    text = "No matching members found.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            } else {
+                                filteredMembers.forEach { member ->
+                                    val checked = member.uid in selectedMemberUids
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                selectedMemberUids = if (checked) {
+                                                    selectedMemberUids - member.uid
+                                                } else {
+                                                    selectedMemberUids + member.uid
+                                                }
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                                            .testTag("select_notice_member_${member.uid}"),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Checkbox(
+                                            checked = checked,
+                                            onCheckedChange = { isChecked ->
+                                                selectedMemberUids = if (isChecked) {
+                                                    selectedMemberUids + member.uid
+                                                } else {
+                                                    selectedMemberUids - member.uid
+                                                }
+                                            }
+                                        )
+                                        AermAvatar(
+                                            name = member.displayName,
+                                            photoBase64 = member.photoBase64,
+                                            size = 30.dp
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = member.displayName.ifBlank { member.memberIdDisplay },
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${member.memberIdDisplay} • ${member.primaryTeamDisplay()}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val selectedMembersOrdered = remember(selectableMembers, selectedMemberUids) {
+                selectableMembers.filter { it.uid in selectedMemberUids }
+            }
+            val canSubmit = title.isNotBlank() && body.isNotBlank() && when (scope) {
+                "all_teams" -> true
+                "individual" -> selectedMembersOrdered.isNotEmpty()
+                else -> resolvedTeamId.isNotBlank()
+            }
+
             Button(
                 onClick = {
+                    val targetUids = if (scope == "individual") {
+                        selectedMembersOrdered.map { it.uid }
+                    } else emptyList()
+                    val targetNames = if (scope == "individual") {
+                        selectedMembersOrdered.map { it.displayName.ifBlank { it.memberIdDisplay } }
+                    } else emptyList()
+                    val finalTeamId = when (scope) {
+                        "all_teams" -> "all"
+                        "individual" -> "individual"
+                        else -> resolvedTeamId
+                    }
+                    val finalTeamName = when (scope) {
+                        "all_teams" -> "All Members"
+                        "individual" -> if (targetNames.size == 1) targetNames.first() else "${targetNames.size} Selected Members"
+                        else -> resolvedTeamName
+                    }
                     onPublish(
                         title,
                         body,
                         scope,
-                        if (scope == "all_teams") "all" else resolvedTeamId,
-                        if (scope == "all_teams") "All Teams" else resolvedTeamName,
-                        if (isEditing) null else selectedAttachmentUri
+                        finalTeamId,
+                        finalTeamName,
+                        if (isEditing) null else selectedAttachmentUri,
+                        isPriorityNotice,
+                        targetUids,
+                        targetNames
                     )
                 },
-                enabled = title.isNotBlank() && body.isNotBlank() && (scope == "all_teams" || resolvedTeamId.isNotBlank()),
+                enabled = canSubmit,
+                colors = if (isPriorityNotice) {
+                    ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                } else {
+                    ButtonDefaults.buttonColors()
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp)
                     .testTag("publish_announcement_button")
             ) {
-                Text(if (isEditing) "Save Announcement" else "Publish Announcement")
+                Text(
+                    when {
+                        isEditing && isPriorityNotice -> "Save Priority Notice"
+                        isEditing -> "Save Announcement"
+                        isPriorityNotice -> "Publish Priority Notice"
+                        else -> "Publish Announcement"
+                    }
+                )
             }
             Spacer(Modifier.height(16.dp))
         }

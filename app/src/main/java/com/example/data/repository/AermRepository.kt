@@ -1867,6 +1867,7 @@ class AermRepository(
                 "teamRoles" to resolvedTeamRoles,
                 "role" to newRole.key,
                 "isTechMember" to effectiveTechFlag,
+                "accountStatus" to targetMember.accountStatusEnum().key,
                 "designation" to targetMember.designation.trim().ifBlank { newRole.label }.take(100),
                 "displayName" to targetMember.displayName.trim().ifBlank { "Member" }.take(100),
                 "email" to targetMember.email.trim().ifBlank { "member@aerm.local" }.take(120),
@@ -1877,6 +1878,10 @@ class AermRepository(
             val existingPhoto = targetMember.photoBase64?.takeIf { it.isNotBlank() && it.length <= 260000 }
             if (existingPhoto != null) {
                 canonicalMembership["photoBase64"] = existingPhoto
+            }
+            val existingLastSeen = targetSnap?.getTimestamp("lastSeenAt") ?: targetMember.lastSeenAt
+            if (existingLastSeen != null) {
+                canonicalMembership["lastSeenAt"] = existingLastSeen
             }
 
             val batch = db.batch()
@@ -2169,6 +2174,7 @@ class AermRepository(
                 "teamRoles" to resolvedTeamRolesMap,
                 "role" to effectiveRole.key,
                 "isTechMember" to effectiveTechFlag,
+                "accountStatus" to target.accountStatusEnum().key,
                 "designation" to cleanDesig,
                 "displayName" to cleanName,
                 "email" to safeEmail,
@@ -2179,6 +2185,10 @@ class AermRepository(
             val existingPhoto = target.photoBase64?.takeIf { it.isNotBlank() && it.length <= 260000 }
             if (existingPhoto != null) {
                 canonicalMembership["photoBase64"] = existingPhoto
+            }
+            val existingLastSeen = targetSnap?.getTimestamp("lastSeenAt") ?: target.lastSeenAt
+            if (existingLastSeen != null) {
+                canonicalMembership["lastSeenAt"] = existingLastSeen
             }
 
             val batch = db.batch()
@@ -2569,7 +2579,7 @@ class AermRepository(
                 "Assigned to: $assigneeLabel • By $safeCreatedBy ($cleanHours hrs). Tap to accept task."
             }
             val targetNotify = notifyTeamMembers
-                .filter { it.belongsToTeam(cleanTeamId) || it.uid in cleanAssigneeUids }
+                .filter { it.canReceiveNotificationsAndEmails() && (it.belongsToTeam(cleanTeamId) || it.uid in cleanAssigneeUids) }
                 .distinctBy { it.uid }
                 .take(450)
             targetNotify.forEach { member ->
@@ -3241,7 +3251,11 @@ class AermRepository(
                     append(" + ${cleanInvitedNames.size} invited")
                 }
             }
-            val notifRecipients = (targetMembers.map { it.uid } + cleanInvitedUids).distinct().take(450)
+            val suspendedUids = recipients.filter { it.isSuspendedAccount() }.map { it.uid }.toSet()
+            val notifRecipients = (targetMembers.map { it.uid } + cleanInvitedUids)
+                .distinct()
+                .filter { it !in suspendedUids }
+                .take(450)
             notifRecipients.forEach { recipientUid ->
                 val member = recipients.firstOrNull { it.uid == recipientUid }
                 val notifId = "meet_${meetingId}_${recipientUid}"
@@ -4549,7 +4563,75 @@ class AermRepository(
     }
 
     // -------------------------------------------------------------------------
-    // Announcements (Admin & Core = All, Head = Own dept, Leader = No, Member = View)
+    // Member Account Status (Active / Inactive / Suspend) & Last Seen Heartbeat
+    // -------------------------------------------------------------------------
+    suspend fun updateMemberAccountStatus(
+        workspaceId: String,
+        targetUid: String,
+        newStatus: com.example.data.model.AccountStatus
+    ): Result<Unit> {
+        val callerUid = requireUserId()
+        val membershipPath = "workspaces/$workspaceId/memberships/$targetUid"
+        return try {
+            val sysSnap = db.collection("systemConfig").document("global").get().await()
+            val ownerUid = sysSnap.getString("ownerUid").orEmpty()
+            val wsRef = db.collection("workspaces").document(workspaceId)
+            val callerMembership = wsRef.collection("memberships").document(callerUid).get().await()
+                .toObject(WorkspaceMembership::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            val callerEmail = currentAuthEmail(callerMembership?.email)
+            val isCallerOwner = isOwnerIdentity(callerUid, ownerUid, callerMembership?.role, callerEmail)
+            val isCallerAdmin = isCallerOwner || callerMembership?.isAdminOrOwner() == true
+            if (!isCallerAdmin) {
+                return Result.failure(IllegalStateException("Access denied: Only Admins or the Owner can change account status."))
+            }
+            val targetSnap = wsRef.collection("memberships").document(targetUid).get().await()
+            val targetMember = targetSnap.toObject(WorkspaceMembership::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                ?: return Result.failure(IllegalStateException("Member record not found."))
+            val targetIsOwner = isOwnerIdentity(targetUid, ownerUid, targetMember.role, targetMember.email)
+            if (targetIsOwner) {
+                return Result.failure(IllegalStateException("Organization Owner account is always Active."))
+            }
+            if (!isCallerOwner && targetUid == callerUid) {
+                return Result.failure(IllegalStateException("You cannot deactivate your own account."))
+            }
+            if (!isCallerOwner && (newStatus == com.example.data.model.AccountStatus.SUSPENDED || targetMember.isSuspendedAccount())) {
+                return Result.failure(IllegalStateException("Only the Organization Owner can suspend or unsuspend members."))
+            }
+            db.document(membershipPath).update(
+                mapOf(
+                    "accountStatus" to newStatus.key,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, membershipPath, auth)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun touchMemberLastSeen(workspaceId: String): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        val membershipPath = "workspaces/$workspaceId/memberships/$uid"
+        return try {
+            db.document(membershipPath).update(
+                mapOf(
+                    "lastSeenAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Announcements & Priority Notices
     // -------------------------------------------------------------------------
     fun observeAnnouncements(
         workspaceId: String,
@@ -4557,29 +4639,47 @@ class AermRepository(
         role: MemberRole,
         teamIds: List<String>
     ): Flow<List<WorkspaceAnnouncement>> = flow {
-        if (role == MemberRole.LEADER) {
-            emit(emptyList())
-            return@flow
-        }
         val colPath = "workspaces/$workspaceId/announcements"
         val baseRef = db.collection("workspaces").document(workspaceId).collection("announcements")
         val qTeams = (listOf("all") + teamIds.map { it.trim() }.filter { it.isNotBlank() && it != "executive" })
             .distinct()
             .take(10)
-        val query = when {
-            role == MemberRole.OWNER || role == MemberRole.ADMIN || role == MemberRole.CORE -> baseRef
-            else -> baseRef.whereIn("targetTeamId", qTeams)
-        }
-        emitAll(
-            query.snapshots()
-                .map { snap ->
+
+        val stream: Flow<List<WorkspaceAnnouncement>> = when {
+            role == MemberRole.OWNER || role == MemberRole.ADMIN || role == MemberRole.CORE -> {
+                baseRef.snapshots().map { snap ->
                     snap.toObjects(WorkspaceAnnouncement::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                         .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
                 }
-                .catch { e ->
-                    handleCatch(e, OperationType.LIST, colPath, viewerUid)
-                    throw e
+            }
+            role == MemberRole.LEADER -> {
+                // Leaders do not see regular announcements, but DO receive Priority Notices targeted to them.
+                baseRef.whereArrayContains("targetMemberUids", viewerUid).snapshots().map { snap ->
+                    snap.toObjects(WorkspaceAnnouncement::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .filter { it.isPriorityNotice }
+                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
                 }
+            }
+            else -> {
+                val teamFlow = baseRef.whereIn("targetTeamId", qTeams).snapshots().map { snap ->
+                    snap.toObjects(WorkspaceAnnouncement::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                val directFlow = baseRef.whereArrayContains("targetMemberUids", viewerUid).snapshots().map { snap ->
+                    snap.toObjects(WorkspaceAnnouncement::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                kotlinx.coroutines.flow.combine(teamFlow, directFlow) { teamList, directList ->
+                    (teamList + directList)
+                        .distinctBy { it.id }
+                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                }
+            }
+        }
+
+        emitAll(
+            stream.catch { e ->
+                handleCatch(e, OperationType.LIST, colPath, viewerUid)
+                throw e
+            }
         )
     }
 
@@ -4593,6 +4693,9 @@ class AermRepository(
         authorName: String,
         authorRole: MemberRole,
         recipients: List<WorkspaceMembership>,
+        isPriorityNotice: Boolean = false,
+        targetMemberUids: List<String> = emptyList(),
+        targetMemberNames: List<String> = emptyList(),
         attachmentFileName: String = "",
         attachmentMimeType: String = "",
         attachmentSizeBytes: Long = 0L,
@@ -4603,15 +4706,60 @@ class AermRepository(
         val path = "workspaces/$workspaceId/announcements/$announcementId"
         val attachmentPath = "$path/attachment/file"
         return try {
-            val safeScope = if (scope == "all_teams") "all_teams" else "specific_team"
-            val safeTargetTeamId = if (safeScope == "all_teams") "all" else targetTeamId.trim().take(60)
+            val safeScope = when (scope) {
+                "all_teams" -> "all_teams"
+                "individual" -> if (isPriorityNotice) "individual" else "specific_team"
+                else -> "specific_team"
+            }
+            val safeTargetTeamId = when (safeScope) {
+                "all_teams" -> "all"
+                "individual" -> "individual"
+                else -> targetTeamId.trim().take(60)
+            }
             if (safeScope == "specific_team") {
-                require(safeTargetTeamId.isNotBlank() && safeTargetTeamId != "all" && safeTargetTeamId != "executive") {
-                    "Select a valid target team for this announcement."
+                require(safeTargetTeamId.isNotBlank() && safeTargetTeamId != "all" && safeTargetTeamId != "executive" && safeTargetTeamId != "individual") {
+                    "Select a valid target team."
                 }
             }
-            val safeTargetTeamName = if (safeScope == "all_teams") "All Teams" else targetTeamName.trim().ifBlank { safeTargetTeamId }.take(80)
-            val safeTitle = title.trim().ifBlank { "Announcement" }.take(140)
+            val cleanDirectUids = targetMemberUids.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(200)
+            if (safeScope == "individual") {
+                require(cleanDirectUids.isNotEmpty()) {
+                    "Select at least one member for an individual priority notice."
+                }
+            }
+            val nonSuspendedRecipients = recipients.filter { it.canReceiveNotificationsAndEmails() }
+            val resolvedNoticeTargets: List<WorkspaceMembership> = when (safeScope) {
+                "all_teams" -> nonSuspendedRecipients
+                "individual" -> nonSuspendedRecipients.filter { it.uid in cleanDirectUids }
+                else -> nonSuspendedRecipients.filter { it.belongsToTeam(safeTargetTeamId) || it.isAdminOrOwner() }
+            }.distinctBy { it.uid }
+
+            val resolvedTargetMemberUids = if (isPriorityNotice) {
+                when (safeScope) {
+                    "individual" -> cleanDirectUids
+                    else -> (resolvedNoticeTargets.map { it.uid } + uid).distinct().take(200)
+                }
+            } else {
+                emptyList()
+            }
+            val resolvedTargetMemberNames = if (safeScope == "individual") {
+                if (targetMemberNames.size == cleanDirectUids.size && targetMemberNames.isNotEmpty()) {
+                    targetMemberNames.map { it.trim().take(80) }.take(200)
+                } else {
+                    cleanDirectUids.map { tid ->
+                        recipients.firstOrNull { it.uid == tid }?.displayName?.ifBlank { "Member" } ?: "Member"
+                    }
+                }
+            } else {
+                emptyList()
+            }
+
+            val safeTargetTeamName = when (safeScope) {
+                "all_teams" -> if (isPriorityNotice) "All Members" else "All Teams"
+                "individual" -> resolvedTargetMemberNames.joinToString(", ").ifBlank { "Selected Member(s)" }.take(120)
+                else -> targetTeamName.trim().ifBlank { safeTargetTeamId }.take(120)
+            }
+            val safeTitle = title.trim().ifBlank { if (isPriorityNotice) "Priority Notice" else "Announcement" }.take(140)
             val safeBody = body.trim().ifBlank { safeTitle }.take(2000)
             val safeAuthor = authorName.trim().ifBlank { "Member" }.take(100)
             val hasFile = attachmentBase64.isNotBlank() && attachmentFileName.isNotBlank()
@@ -4630,9 +4778,17 @@ class AermRepository(
                 "authorUid" to uid,
                 "authorName" to safeAuthor,
                 "authorRole" to authorRole.key,
+                "isPriorityNotice" to isPriorityNotice,
+                "seenByUids" to listOf(uid),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+            if (resolvedTargetMemberUids.isNotEmpty()) {
+                annPayload["targetMemberUids"] = resolvedTargetMemberUids
+            }
+            if (resolvedTargetMemberNames.isNotEmpty()) {
+                annPayload["targetMemberNames"] = resolvedTargetMemberNames
+            }
             if (hasFile) {
                 annPayload["fileName"] = safeFileName
                 annPayload["mimeType"] = safeMime
@@ -4655,20 +4811,26 @@ class AermRepository(
             }
             batch.set(db.document(path), annPayload)
 
-            // Leaders do NOT have access to Announcements per policy matrix
-            val eligibleRecipients = recipients.filter { m ->
-                m.role != MemberRole.LEADER.key &&
-                    (safeScope == "all_teams" || m.belongsToTeam(safeTargetTeamId) || m.isAdminOrOwner())
-            }.distinctBy { it.uid }.take(450)
+            val eligibleRecipients = if (isPriorityNotice) {
+                // Priority notices reach ALL targeted non-suspended members (including Leaders & Inactive).
+                resolvedNoticeTargets.take(450)
+            } else {
+                // Regular announcements exclude Leaders & Suspended members.
+                nonSuspendedRecipients.filter { m ->
+                    m.role != MemberRole.LEADER.key &&
+                        (safeScope == "all_teams" || m.belongsToTeam(safeTargetTeamId) || m.isAdminOrOwner())
+                }.distinctBy { it.uid }.take(450)
+            }
 
+            val notifType = if (isPriorityNotice) "notice" else "announcement"
+            val notifPrefix = if (isPriorityNotice) "PRIORITY NOTICE" else "Announcement"
             eligibleRecipients.forEach { member ->
-                val notifId = "ann_${announcementId}_${member.uid}"
+                val notifId = "${if (isPriorityNotice) "notice" else "ann"}_${announcementId}_${member.uid}"
                 val notifRef = db.collection("workspaces").document(workspaceId)
                     .collection("notifications").document(notifId)
-                val notifTeamId = if (safeScope == "all_teams") {
-                    member.teamId.ifBlank { "all" }
-                } else {
-                    safeTargetTeamId
+                val notifTeamId = when (safeScope) {
+                    "all_teams", "individual" -> member.teamId.ifBlank { "all" }
+                    else -> safeTargetTeamId
                 }.take(60)
                 batch.set(
                     notifRef,
@@ -4677,8 +4839,8 @@ class AermRepository(
                         "recipientUid" to member.uid,
                         "senderUid" to uid,
                         "teamId" to notifTeamId,
-                        "type" to "announcement",
-                        "title" to "Announcement ($safeTargetTeamName): $safeTitle".take(140),
+                        "type" to notifType,
+                        "title" to "$notifPrefix ($safeTargetTeamName): $safeTitle".take(140),
                         "body" to "By $safeAuthor: ${safeBody.take(160)}".take(600),
                         "referenceId" to announcementId,
                         "isRead" to false,
@@ -4694,6 +4856,28 @@ class AermRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, path, auth)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun acknowledgePriorityNotice(
+        workspaceId: String,
+        announcementId: String
+    ): Result<Unit> {
+        val uid = requireUserId()
+        val path = "workspaces/$workspaceId/announcements/$announcementId"
+        return try {
+            db.document(path).update(
+                mapOf(
+                    "seenByUids" to FieldValue.arrayUnion(uid),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path, auth)
             Result.failure(e)
         }
     }
@@ -4750,14 +4934,22 @@ class AermRepository(
         requireUserId()
         val path = "workspaces/$workspaceId/announcements/$announcementId"
         return try {
-            val safeScope = if (scope == "all_teams") "all_teams" else "specific_team"
-            val safeTargetTeamId = if (safeScope == "all_teams") "all" else targetTeamId.trim().take(60)
+            val safeScope = when (scope) {
+                "all_teams" -> "all_teams"
+                "individual" -> "individual"
+                else -> "specific_team"
+            }
+            val safeTargetTeamId = when (safeScope) {
+                "all_teams" -> "all"
+                "individual" -> "individual"
+                else -> targetTeamId.trim().take(60)
+            }
             if (safeScope == "specific_team") {
                 require(safeTargetTeamId.isNotBlank() && safeTargetTeamId != "all" && safeTargetTeamId != "executive") {
                     "Select a valid target team."
                 }
             }
-            val safeTargetTeamName = if (safeScope == "all_teams") "All Teams" else targetTeamName.trim().ifBlank { safeTargetTeamId }.take(80)
+            val safeTargetTeamName = if (safeScope == "all_teams") "All Teams" else targetTeamName.trim().ifBlank { safeTargetTeamId }.take(120)
             val safeTitle = title.trim().ifBlank { "Announcement" }.take(140)
             val safeBody = body.trim().ifBlank { safeTitle }.take(2000)
 

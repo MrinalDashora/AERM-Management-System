@@ -5,9 +5,13 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.appcheck.FirebaseAppCheck
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 data class DraftedEmail(
@@ -192,68 +196,129 @@ class GeminiEmailDrafter {
             Draft input: ${draftText.ifBlank { titleHint.ifBlank { "Provide an executive update." } }}
         """.trimIndent()
 
+        ensureFreshFirebaseTokens(forceRefresh = false)
         var lastError: Exception? = null
         val modelsToTry = listOf(
             "gemini-3.5-flash-lite" to liteTextModel,
             "gemini-3.8-flash" to flashTextModel
         )
         for ((modelName, candidate) in modelsToTry) {
-            try {
-                val response = withTimeout(45_000L) {
-                    candidate.generateContent(prompt)
-                }
-                val text = response.text?.trim()
-                    ?: throw IllegalStateException("Gemini returned an empty response.")
-                synchronized(polishCache) {
-                    if (polishCache.size >= 30) {
-                        val oldest = polishCache.entries.firstOrNull()?.key
-                        if (oldest != null) polishCache.remove(oldest)
+            var attemptedForceRefresh = false
+            while (true) {
+                try {
+                    val response = withTimeout(55_000L) {
+                        candidate.generateContent(prompt)
                     }
-                    polishCache[cacheKey] = text
+                    val text = response.text?.trim()
+                        ?: throw IllegalStateException("Gemini returned an empty response.")
+                    synchronized(polishCache) {
+                        if (polishCache.size >= 30) {
+                            val oldest = polishCache.entries.firstOrNull()?.key
+                            if (oldest != null) polishCache.remove(oldest)
+                        }
+                        polishCache[cacheKey] = text
+                    }
+                    return Result.success(text)
+                } catch (e: TimeoutCancellationException) {
+                    Log.e(TAG, "Gemini polish timed out on $modelName", e)
+                    lastError = IllegalStateException("Gemini AI timed out. Check connection and try again.")
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Gemini polish failed on $modelName (forceRefreshed=$attemptedForceRefresh)", e)
+                    if (!attemptedForceRefresh && isTokenExpiredOrAuthError(e)) {
+                        attemptedForceRefresh = true
+                        ensureFreshFirebaseTokens(forceRefresh = true)
+                        continue
+                    }
+                    lastError = e
+                    if (!isQuotaOrRetryableError(e)) {
+                        return Result.failure(formatFriendlyAiError(lastError))
+                    }
+                    break
                 }
-                return Result.success(text)
-            } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Gemini polish timed out on $modelName", e)
-                lastError = IllegalStateException("Gemini AI timed out after 45 seconds. Check connection and try again.")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Gemini polish failed on $modelName", e)
-                lastError = e
-                if (!isQuotaOrRetryableError(e)) break
             }
         }
         return Result.failure(formatFriendlyAiError(lastError))
     }
 
     private suspend fun runDraft(prompt: String): Result<DraftedEmail> {
+        ensureFreshFirebaseTokens(forceRefresh = false)
         var lastError: Exception? = null
         val modelsToTry = listOf(
             "gemini-3.5-flash-lite" to liteEmailModel,
             "gemini-3.8-flash" to flashEmailModel
         )
         for ((modelName, candidate) in modelsToTry) {
-            try {
-                val response = withTimeout(45_000L) {
-                    candidate.generateContent(prompt)
+            var attemptedForceRefresh = false
+            while (true) {
+                try {
+                    val response = withTimeout(55_000L) {
+                        candidate.generateContent(prompt)
+                    }
+                    val rawJson = response.text ?: throw IllegalStateException("Gemini returned an empty response.")
+                    val json = JSONObject(rawJson)
+                    val subject = json.getString("subject").trim()
+                    val body = json.getString("body").trim()
+                    return Result.success(DraftedEmail(subject = subject, body = body, generatedByAi = true))
+                } catch (e: TimeoutCancellationException) {
+                    Log.e(TAG, "Gemini email drafting timed out on $modelName", e)
+                    lastError = IllegalStateException("Gemini email generation timed out.")
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Gemini email drafting failed on $modelName (forceRefreshed=$attemptedForceRefresh)", e)
+                    if (!attemptedForceRefresh && isTokenExpiredOrAuthError(e)) {
+                        attemptedForceRefresh = true
+                        ensureFreshFirebaseTokens(forceRefresh = true)
+                        continue
+                    }
+                    lastError = e
+                    if (!isQuotaOrRetryableError(e)) {
+                        return Result.failure(formatFriendlyAiError(lastError))
+                    }
+                    break
                 }
-                val rawJson = response.text ?: throw IllegalStateException("Gemini returned an empty response.")
-                val json = JSONObject(rawJson)
-                val subject = json.getString("subject").trim()
-                val body = json.getString("body").trim()
-                return Result.success(DraftedEmail(subject = subject, body = body, generatedByAi = true))
-            } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Gemini email drafting timed out on $modelName", e)
-                lastError = IllegalStateException("Gemini email generation timed out after 45 seconds.")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Gemini email drafting failed on $modelName", e)
-                lastError = e
-                if (!isQuotaOrRetryableError(e)) break
             }
         }
         return Result.failure(formatFriendlyAiError(lastError))
+    }
+
+    private suspend fun ensureFreshFirebaseTokens(forceRefresh: Boolean) {
+        withTimeoutOrNull(8_000L) {
+            runCatching {
+                Firebase.auth.currentUser?.getIdToken(forceRefresh)?.await()
+            }.onFailure { err ->
+                Log.w(TAG, "Auth ID token refresh warning (force=$forceRefresh): ${err.message}")
+            }
+        }
+        withTimeoutOrNull(8_000L) {
+            runCatching {
+                val appCheck = FirebaseAppCheck.getInstance()
+                appCheck.setTokenAutoRefreshEnabled(true)
+                appCheck.getAppCheckToken(forceRefresh).await()
+            }.onFailure { err ->
+                Log.w(TAG, "App Check token refresh warning (force=$forceRefresh): ${err.message}")
+            }
+        }
+    }
+
+    private fun isTokenExpiredOrAuthError(e: Exception): Boolean {
+        val msg = (e.localizedMessage ?: e.message ?: "").lowercase()
+        val causeMsg = (e.cause?.localizedMessage ?: e.cause?.message ?: "").lowercase()
+        val combined = "$msg $causeMsg"
+        return combined.contains("token") ||
+            combined.contains("expired") ||
+            combined.contains("unauthenticated") ||
+            combined.contains("app check") ||
+            combined.contains("appcheck") ||
+            combined.contains("401") ||
+            combined.contains("403") ||
+            combined.contains("credential") ||
+            combined.contains("recaptcha") ||
+            combined.contains("permission_denied")
     }
 
     private fun isQuotaOrRetryableError(e: Exception): Boolean {
@@ -265,20 +330,27 @@ class GeminiEmailDrafter {
             msg.contains("credit") ||
             msg.contains("overloaded") ||
             msg.contains("unavailable") ||
-            msg.contains("not found")
+            msg.contains("not found") ||
+            isTokenExpiredOrAuthError(e)
     }
 
     private fun formatFriendlyAiError(e: Exception?): Exception {
         val raw = e?.localizedMessage ?: e?.message ?: "Gemini AI could not process the request right now."
         val lower = raw.lowercase()
-        return if (lower.contains("quota") || lower.contains("limit") || lower.contains("429") ||
-            lower.contains("resource_exhausted") || lower.contains("credit")
-        ) {
-            IllegalStateException(
-                "Firebase AI free-tier quota reached. Wait a moment for quota reset, or link a Blaze billing account in Firebase Console for higher Gemini AI limits."
-            )
-        } else {
-            e ?: IllegalStateException(raw)
+        return when {
+            lower.contains("quota") || lower.contains("limit") || lower.contains("429") ||
+                lower.contains("resource_exhausted") || lower.contains("credit") -> {
+                IllegalStateException(
+                    "Firebase AI free-tier quota reached. Wait a moment for quota reset, or link a Blaze billing account in Firebase Console for higher Gemini AI limits."
+                )
+            }
+            lower.contains("token") || lower.contains("expired") || lower.contains("unauthenticated") ||
+                lower.contains("app check") || lower.contains("appcheck") || lower.contains("recaptcha") -> {
+                IllegalStateException(
+                    "Session security token expired and automatic refresh failed. Check your internet connection or sign out and sign back in, then try Gemini AI again."
+                )
+            }
+            else -> e ?: IllegalStateException(raw)
         }
     }
 

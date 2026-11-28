@@ -63,9 +63,26 @@ class BackgroundNotificationSyncWorker(
         val workspaceId = session?.workspaceId?.ifBlank { "aerm_main" } ?: "aerm_main"
 
         return runCatching {
-            val snap = FirebaseFirestore
-                .getInstance(applicationContext.getString(R.string.firestore_database_id))
-                .collection("workspaces")
+            val db = FirebaseFirestore.getInstance(
+                applicationContext.getString(R.string.firestore_database_id)
+            )
+            // Respect Suspended account status: suspended users receive NO notifications at all.
+            // Inactive users DO continue to receive notifications per organization policy.
+            val memberSnap = runCatching {
+                db.collection("workspaces")
+                    .document(workspaceId)
+                    .collection("memberships")
+                    .document(currentUid)
+                    .get()
+                    .await()
+            }.getOrNull()
+            val accountStatus = memberSnap?.getString("accountStatus")?.trim()?.lowercase().orEmpty()
+            if (accountStatus == "suspended") {
+                AermNotificationManager.cancelAllBackgroundWork(applicationContext)
+                return@runCatching Result.success()
+            }
+
+            val snap = db.collection("workspaces")
                 .document(workspaceId)
                 .collection("notifications")
                 .whereEqualTo("recipientUid", currentUid)
@@ -78,28 +95,32 @@ class BackgroundNotificationSyncWorker(
                 .mapNotNull { it.toObject(WorkspaceNotification::class.java) }
                 .sortedBy { it.createdAt?.toDate()?.time ?: 0L }
 
-            if (unread.isEmpty()) return@runCatching Result.success()
-
-            val delivered = prefs.getDeliveredNotificationIds()
-            val unseen = unread.filter { it.id.isNotBlank() && it.id !in delivered }
-            if (unseen.isNotEmpty()) {
-                unseen.forEach { notif ->
-                    val channelId = when (notif.type) {
-                        "meeting", "meeting_request" -> AermNotificationManager.CHANNEL_MEETING_REMINDERS
-                        else -> AermNotificationManager.CHANNEL_ALERTS
+            if (unread.isNotEmpty()) {
+                val delivered = prefs.getDeliveredNotificationIds()
+                val unseen = unread.filter { it.id.isNotBlank() && it.id !in delivered }
+                if (unseen.isNotEmpty()) {
+                    unseen.forEach { notif ->
+                        val channelId = when (notif.type) {
+                            "notice" -> AermNotificationManager.CHANNEL_PRIORITY_NOTICES
+                            "meeting", "meeting_request" -> AermNotificationManager.CHANNEL_MEETING_REMINDERS
+                            else -> AermNotificationManager.CHANNEL_ALERTS
+                        }
+                        AermNotificationManager.postSystemNotification(
+                            context = applicationContext,
+                            channelId = channelId,
+                            notificationKey = "ws_notif_${notif.id}",
+                            title = notif.title,
+                            body = notif.body
+                        )
                     }
-                    AermNotificationManager.postSystemNotification(
-                        context = applicationContext,
-                        channelId = channelId,
-                        notificationKey = "ws_notif_${notif.id}",
-                        title = notif.title,
-                        body = notif.body
-                    )
+                    prefs.markNotificationsDelivered(unseen.map { it.id })
                 }
-                prefs.markNotificationsDelivered(unseen.map { it.id })
             }
+            // Chain next fast background check so notifications keep arriving when app is closed.
+            AermNotificationManager.scheduleFastBackgroundPulse(applicationContext, delayMinutes = 2L)
             Result.success()
         }.getOrElse {
+            AermNotificationManager.scheduleFastBackgroundPulse(applicationContext, delayMinutes = 3L)
             Result.retry()
         }
     }
