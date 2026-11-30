@@ -1,6 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import admin from 'firebase-admin';
-import { getFirestore } from 'firebase-admin/firestore';
+import { getFirestore, type DocumentReference } from 'firebase-admin/firestore';
 
 const DESIGNATED_OWNER_EMAIL = 'tanujkumar2405@gmail.com';
 const DEFAULT_DATABASE_ID = 'ai-studio-android-aerm-e0851636-18b4-4d67-b75a-f616adeca3fe';
@@ -156,7 +156,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     // Gather all device tokens for eligible recipients
-    type TokenEntry = { token: string; ref: FirebaseFirestore.DocumentReference };
+    type TokenEntry = { token: string; ref: DocumentReference };
     const entries: TokenEntry[] = [];
     await Promise.all(
       eligibleUids.map(async (uid) => {
@@ -177,7 +177,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const messaging = app.messaging();
     const channelId = channelForType(type);
     let totalSent = 0;
-    const staleRefs: FirebaseFirestore.DocumentReference[] = [];
+    const staleRefs: DocumentReference[] = [];
 
     for (let i = 0; i < entries.length; i += 450) {
       const batch = entries.slice(i, i + 450);

@@ -198,6 +198,7 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // 4. Real-time workspace subscriptions aligned 1:1 with firestore.rules list predicates
   useEffect(() => {
     if (!user || !db || !canAccessWorkspace) return;
+    const firestore = db;
     const unsubs: Array<() => void> = [];
     const uid = user.uid;
     const myTeams = memberTeamIds(myMembership);
@@ -262,7 +263,7 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
       myTeams.forEach((tid) => {
         unsubs.push(
           onSnapshot(
-            query(collection(db, 'workspaces', WORKSPACE_ID, 'tasks'), where('teamId', '==', tid)),
+            query(collection(firestore, 'workspaces', WORKSPACE_ID, 'tasks'), where('teamId', '==', tid)),
             (snap) => {
               byTeam.set(tid, snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceTask)));
               flushTasks();
@@ -394,7 +395,7 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
         myTeams.forEach((tid) => {
           unsubs.push(
             onSnapshot(
-              query(collection(db, 'workspaces', WORKSPACE_ID, 'announcements'), where('targetTeamId', '==', tid)),
+              query(collection(firestore, 'workspaces', WORKSPACE_ID, 'announcements'), where('targetTeamId', '==', tid)),
               (snap) => {
                 buckets.set(`team_${tid}`, snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceAnnouncement)));
                 flushAnns();
