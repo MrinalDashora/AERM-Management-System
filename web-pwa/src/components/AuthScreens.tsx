@@ -8,7 +8,7 @@ export const FirebaseConfigMissingScreen: React.FC = () => (
   <div className="min-h-screen flex items-center justify-center p-6">
     <div className="aerm-card max-w-md w-full p-6 space-y-4">
       <div className="flex items-center gap-3">
-        <img src="/icon.svg" alt="AERM" className="w-11 h-11 rounded-2xl" />
+        <img src="/logo.png" alt="AERM" className="w-11 h-11 rounded-2xl" />
         <div>
           <h1 className="text-lg font-bold">AERM Web PWA Setup</h1>
           <p className="text-xs text-[var(--ink-secondary)]">Firebase Web App env vars required</p>
@@ -43,7 +43,7 @@ export const GoogleSignInScreen: React.FC = () => {
     <div className="min-h-screen flex items-center justify-center p-6 safe-top safe-bottom">
       <div className="aerm-card max-w-md w-full p-7 space-y-6 shadow-xl">
         <div className="flex flex-col items-center text-center space-y-3">
-          <img src="/icon.svg" alt="AERM" className="w-16 h-16 rounded-2xl shadow-md" />
+          <img src="/logo.png" alt="AERM" className="w-16 h-16 rounded-2xl shadow-md" />
           <div>
             <h1 className="text-2xl font-bold tracking-tight">AERM Workspace</h1>
             <p className="text-sm text-[var(--ink-secondary)] mt-1">
@@ -205,7 +205,7 @@ export const AccountGateScreen: React.FC<{ mode: 'inactive' | 'suspended' | 'mai
 
 export const EmptyLoadingScreen: React.FC = () => (
   <div className="min-h-screen flex flex-col items-center justify-center gap-3 p-6">
-    <img src="/icon.svg" alt="AERM" className="w-12 h-12 rounded-2xl animate-pulse" />
+    <img src="/logo.png" alt="AERM" className="w-12 h-12 rounded-2xl animate-pulse" />
     <div className="flex items-center gap-2 text-sm text-[var(--ink-secondary)]">
       <ShieldAlert className="w-4 h-4 text-[var(--primary)]" />
       <span>Syncing AERM Workspace...</span>

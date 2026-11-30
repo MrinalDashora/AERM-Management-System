@@ -159,7 +159,7 @@ export async function registerWebPushToken(uid: string): Promise<{ enabled: bool
     const title = payload.data?.title || payload.notification?.title || 'AERM Alert';
     const body = payload.data?.body || payload.notification?.body || '';
     if (Notification.permission === 'granted' && body) {
-      swReg.showNotification(title, { body, icon: '/icon.svg' }).catch(() => {});
+      swReg.showNotification(title, { body, icon: '/icon-192.png' }).catch(() => {});
     }
   });
 

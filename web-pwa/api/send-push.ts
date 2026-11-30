@@ -221,8 +221,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           notification: {
             title: title || 'AERM Alert',
             body: messageBody,
-            icon: '/icon.svg',
-            badge: '/icon.svg',
+            icon: '/icon-192.png',
+            badge: '/icon-192.png',
           },
         },
       });
