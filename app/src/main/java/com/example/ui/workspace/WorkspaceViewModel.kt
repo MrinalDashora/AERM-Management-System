@@ -2649,6 +2649,11 @@ class WorkspaceViewModel(
         viewModelScope.launch {
             _isPublishingOta.value = true
             try {
+                val resolvedApkUrl = if (apkDownloadUrl.isNotBlank()) {
+                    OtaUpdateManager.resolveDirectApkDownloadUrl(apkDownloadUrl)
+                } else {
+                    ""
+                }
                 val res = repository.updateOtaConfig(
                     otaManifestUrl = otaManifestUrl,
                     latestVersionName = latestVersionName,
@@ -2656,12 +2661,12 @@ class WorkspaceViewModel(
                     minSupportedVersionCode = minSupportedVersionCode,
                     mandatoryUpdate = mandatoryUpdate,
                     releaseNotes = releaseNotes,
-                    apkDownloadUrl = apkDownloadUrl,
+                    apkDownloadUrl = resolvedApkUrl,
                     apkSha256 = apkSha256
                 )
                 if (res.isSuccess) {
                     recheckForUpdates()
-                    val cleanUrl = apkDownloadUrl.trim()
+                    val cleanUrl = resolvedApkUrl.trim()
                     val versionLabel = latestVersionName.trim()
                         .takeIf { it.isNotBlank() }
                         ?.let { if (it.startsWith("v", ignoreCase = true)) it else "v$it" }
@@ -2686,9 +2691,9 @@ class WorkspaceViewModel(
                             apkDownloadUrl = cleanUrl,
                             releaseNotes = releaseNotes
                         )
-                        postBanner("OTA $versionLabel published! $emailSummary")
+                        postBanner("OTA $versionLabel published (direct APK auto-download)! $emailSummary")
                     } else {
-                        postBanner("Saved OTA update settings. Clients will enforce updates automatically.")
+                        postBanner("Saved OTA update settings with direct APK auto-download link.")
                     }
                 } else {
                     postBanner(res.exceptionOrNull()?.localizedMessage ?: "Could not save OTA settings.", isError = true)

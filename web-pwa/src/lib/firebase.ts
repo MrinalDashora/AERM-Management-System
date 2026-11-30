@@ -20,35 +20,49 @@ import {
 } from 'firebase/firestore';
 import { getMessaging, getToken, isSupported, onMessage, type Messaging } from 'firebase/messaging';
 
-function cleanEnv(raw: string | undefined): string {
+function cleanToken(raw: string | undefined): string {
   if (!raw) return '';
-  return raw.trim().replace(/^["']+|["',;]+$/g, '').trim();
+  const firstToken = raw.trim().split(/[\s\r\n]+/)[0] || '';
+  return firstToken.replace(/^["']+|["',;]+$/g, '').trim();
 }
 
 const DEFAULT_PROJECT_ID = 'gen-lang-client-0870955340';
 const DEFAULT_DATABASE_ID = 'ai-studio-android-aerm-e0851636-18b4-4d67-b75a-f616adeca3fe';
 
-const envDatabaseId = cleanEnv(import.meta.env.VITE_FIRESTORE_DATABASE_ID as string | undefined);
+const rawDbId = cleanToken(import.meta.env.VITE_FIRESTORE_DATABASE_ID as string | undefined);
 export const FIRESTORE_DATABASE_ID =
-  !envDatabaseId || envDatabaseId === '(default)' || envDatabaseId === 'default'
+  !rawDbId || rawDbId === '(default)' || rawDbId === 'default' || !/^[a-z0-9-]+$/i.test(rawDbId)
     ? DEFAULT_DATABASE_ID
-    : envDatabaseId;
+    : rawDbId;
+
+const rawProjectId = cleanToken(import.meta.env.VITE_FIREBASE_PROJECT_ID as string | undefined);
+const resolvedProjectId =
+  rawProjectId && /^[a-z][a-z0-9-]{3,35}$/i.test(rawProjectId)
+    ? rawProjectId
+    : DEFAULT_PROJECT_ID;
+
+const rawAuthDomain = cleanToken(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined);
+const resolvedAuthDomain =
+  rawAuthDomain && rawAuthDomain.includes('.') && !rawAuthDomain.includes('=')
+    ? rawAuthDomain
+    : `${resolvedProjectId}.firebaseapp.com`;
+
+const rawStorageBucket = cleanToken(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET as string | undefined);
+const resolvedStorageBucket =
+  rawStorageBucket && rawStorageBucket.includes('.') && !rawStorageBucket.includes('=')
+    ? rawStorageBucket
+    : `${resolvedProjectId}.firebasestorage.app`;
+
+const rawSenderId = cleanToken(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined);
+const resolvedSenderId = /^\d+$/.test(rawSenderId) ? rawSenderId : '498955654782';
 
 const firebaseConfig = {
-  apiKey: cleanEnv(import.meta.env.VITE_FIREBASE_API_KEY as string | undefined),
-  authDomain:
-    cleanEnv(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined) ||
-    `${DEFAULT_PROJECT_ID}.firebaseapp.com`,
-  projectId:
-    cleanEnv(import.meta.env.VITE_FIREBASE_PROJECT_ID as string | undefined) ||
-    DEFAULT_PROJECT_ID,
-  storageBucket:
-    cleanEnv(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET as string | undefined) ||
-    `${DEFAULT_PROJECT_ID}.firebasestorage.app`,
-  messagingSenderId:
-    cleanEnv(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined) ||
-    '498955654782',
-  appId: cleanEnv(import.meta.env.VITE_FIREBASE_APP_ID as string | undefined),
+  apiKey: cleanToken(import.meta.env.VITE_FIREBASE_API_KEY as string | undefined),
+  authDomain: resolvedAuthDomain,
+  projectId: resolvedProjectId,
+  storageBucket: resolvedStorageBucket,
+  messagingSenderId: resolvedSenderId,
+  appId: cleanToken(import.meta.env.VITE_FIREBASE_APP_ID as string | undefined),
 };
 
 export const firebaseProjectId = firebaseConfig.projectId;
@@ -173,7 +187,7 @@ const LOCAL_TOKEN_DOC_KEY = 'aerm_web_push_doc_id';
 
 export async function registerWebPushToken(uid: string): Promise<{ enabled: boolean; reason?: string }> {
   if (!firebaseApp || !db) return { enabled: false, reason: 'Firebase not configured' };
-  const vapidKey = cleanEnv(import.meta.env.VITE_FIREBASE_VAPID_KEY as string | undefined);
+  const vapidKey = cleanToken(import.meta.env.VITE_FIREBASE_VAPID_KEY as string | undefined);
   if (!vapidKey) {
     return { enabled: false, reason: 'Add VITE_FIREBASE_VAPID_KEY in Vercel to enable Web Push.' };
   }

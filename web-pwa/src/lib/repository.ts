@@ -1201,6 +1201,44 @@ export async function updateMaintenanceMode(enabled: boolean, message: string): 
   });
 }
 
+async function resolveDirectApkDownloadUrl(rawUrl: string): Promise<string> {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const pathNoQuery = normalized.split('?')[0].split('#')[0];
+  if (pathNoQuery.toLowerCase().endsWith('.apk')) return normalized;
+
+  const driveMatch = normalized.match(/drive\.google\.com\/(?:file\/d\/|open\?id=|uc\?(?:[^#]*&)?id=)([a-zA-Z0-9_-]{10,})/i);
+  if (driveMatch?.[1]) {
+    return `https://drive.usercontent.google.com/download?id=${driveMatch[1]}&export=download&confirm=t`;
+  }
+
+  const tagMatch = normalized.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/releases\/(?:tag|expanded_assets)\/([^/?#]+)/i);
+  const latestMatch = normalized.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)(?:\/releases(?:\/latest)?)?\/?(?:\?.*)?$/i);
+  const apiUrl = tagMatch
+    ? `https://api.github.com/repos/${tagMatch[1]}/${tagMatch[2]}/releases/tags/${tagMatch[3]}`
+    : latestMatch
+      ? `https://api.github.com/repos/${latestMatch[1]}/${latestMatch[2]}/releases/latest`
+      : '';
+  if (apiUrl) {
+    try {
+      const resp = await fetch(apiUrl, { headers: { Accept: 'application/vnd.github+json' } });
+      if (resp.ok) {
+        const data = (await resp.json()) as { assets?: Array<{ name?: string; browser_download_url?: string }> };
+        const apkAsset = data.assets?.find(
+          (a) => a.name?.toLowerCase().endsWith('.apk') && a.browser_download_url
+        );
+        if (apkAsset?.browser_download_url) {
+          return apkAsset.browser_download_url.trim();
+        }
+      }
+    } catch {
+      // Fallback to normalized URL
+    }
+  }
+  return normalized;
+}
+
 export async function updateSystemOtaAndPush(params: {
   pushApiBaseUrl: string;
   latestVersionName: string;
@@ -1215,13 +1253,14 @@ export async function updateSystemOtaAndPush(params: {
   if (cleanPushUrl && !cleanPushUrl.startsWith('https://')) {
     throw new Error('Push API / Web App URL must start with https://');
   }
+  const resolvedApkUrl = (await resolveDirectApkDownloadUrl(params.apkDownloadUrl)).slice(0, 500);
   await updateDoc(doc(requireDb(), 'systemConfig', 'global'), {
     pushApiBaseUrl: cleanPushUrl,
     latestVersionName: params.latestVersionName.trim().slice(0, 40),
     latestVersionCode: Math.max(0, Math.floor(params.latestVersionCode)),
     minSupportedVersionCode: Math.max(0, Math.floor(params.minSupportedVersionCode)),
     mandatoryUpdate: params.mandatoryUpdate,
-    apkDownloadUrl: params.apkDownloadUrl.trim().slice(0, 500),
+    apkDownloadUrl: resolvedApkUrl,
     releaseNotes: params.releaseNotes.trim().slice(0, 2000),
     updatedAt: serverTimestamp(),
   });

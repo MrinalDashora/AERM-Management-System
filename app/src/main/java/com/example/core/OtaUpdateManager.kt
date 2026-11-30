@@ -244,9 +244,11 @@ object OtaUpdateManager {
     }
 
     private val githubReleaseTagRegex =
-        Regex("""^https?://github\.com/([^/]+)/([^/]+)/releases/tag/([^/?#]+)""", RegexOption.IGNORE_CASE)
+        Regex("""^https?://github\.com/([^/]+)/([^/]+)/releases/(?:tag|expanded_assets)/([^/?#]+)""", RegexOption.IGNORE_CASE)
     private val githubReleaseLatestRegex =
-        Regex("""^https?://github\.com/([^/]+)/([^/]+)/releases(?:/latest)?/?(?:\?.*)?$""", RegexOption.IGNORE_CASE)
+        Regex("""^https?://github\.com/([^/]+)/([^/]+)(?:/releases(?:/latest)?)?/?(?:\?.*)?(?:#.*)?$""", RegexOption.IGNORE_CASE)
+    private val githubApkHrefRegex =
+        Regex("""href="(/[^/]+/[^/]+/releases/download/[^"]+\.apk)"""", RegexOption.IGNORE_CASE)
     private val driveFileIdRegex =
         Regex("""drive\.google\.com/(?:file/d/|open\?id=|uc\?(?:[^#]*&)?id=)([a-zA-Z0-9_-]{10,})""", RegexOption.IGNORE_CASE)
 
@@ -262,9 +264,9 @@ object OtaUpdateManager {
     )
 
     /**
-     * Converts GitHub Release page URLs (e.g. /releases/tag/..., /releases/latest, /releases)
-     * and Google Drive share/view links into direct .apk download URLs so Chrome starts
-     * auto-downloading the APK immediately without making the user scroll or tap again.
+     * Converts GitHub Release page URLs (e.g. /releases/tag/..., /releases/latest, /releases,
+     * or bare repo URLs) and Google Drive share/view links into direct .apk download URLs
+     * so Chrome starts auto-downloading the APK immediately without showing any GitHub webpage.
      */
     suspend fun resolveDirectApkDownloadUrl(rawUrl: String): String = withContext(Dispatchers.IO) {
         val trimmed = rawUrl.trim()
@@ -286,21 +288,22 @@ object OtaUpdateManager {
             return@withContext "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t"
         }
 
-        // 3. GitHub Release page (/releases/tag/<tag> or /releases/latest or /releases)
-        // Resolve the actual .apk asset's browser_download_url via GitHub Releases API
-        val apiUrl = githubReleaseTagRegex.find(normalized)?.let { m ->
-            val owner = m.groupValues[1]
-            val repo = m.groupValues[2]
-            val tag = m.groupValues[3]
-            "https://api.github.com/repos/$owner/$repo/releases/tags/$tag"
-        } ?: githubReleaseLatestRegex.find(normalized)?.let { m ->
-            val owner = m.groupValues[1]
-            val repo = m.groupValues[2]
-            "https://api.github.com/repos/$owner/$repo/releases/latest"
-        }
+        // 3. GitHub Release page (/releases/tag/<tag>, /releases/latest, /releases, or repo URL)
+        val tagMatch = githubReleaseTagRegex.find(normalized)
+        val latestMatch = if (tagMatch == null) githubReleaseLatestRegex.find(normalized) else null
+        val owner = tagMatch?.groupValues?.getOrNull(1) ?: latestMatch?.groupValues?.getOrNull(1)
+        val repo = tagMatch?.groupValues?.getOrNull(2) ?: latestMatch?.groupValues?.getOrNull(2)
+        val tag = tagMatch?.groupValues?.getOrNull(3)
 
-        if (!apiUrl.isNullOrBlank()) {
-            val resolvedAssetUrl = runCatching {
+        if (!owner.isNullOrBlank() && !repo.isNullOrBlank()) {
+            val apiUrl = if (!tag.isNullOrBlank()) {
+                "https://api.github.com/repos/$owner/$repo/releases/tags/$tag"
+            } else {
+                "https://api.github.com/repos/$owner/$repo/releases/latest"
+            }
+
+            // 3a. Primary: GitHub Releases JSON API
+            val resolvedFromApi = runCatching {
                 val req = Request.Builder()
                     .url(apiUrl)
                     .header("Accept", "application/vnd.github+json")
@@ -319,8 +322,56 @@ object OtaUpdateManager {
                         ?.trim()
                 }
             }.getOrNull()
-            if (!resolvedAssetUrl.isNullOrBlank()) {
-                return@withContext resolvedAssetUrl
+            if (!resolvedFromApi.isNullOrBlank()) {
+                return@withContext resolvedFromApi
+            }
+
+            // 3b. Fallback (zero API rate limit): fetch GitHub expanded_assets / release HTML
+            val htmlCandidates = buildList {
+                if (!tag.isNullOrBlank()) {
+                    add("https://github.com/$owner/$repo/releases/expanded_assets/$tag")
+                    add("https://github.com/$owner/$repo/releases/tag/$tag")
+                } else {
+                    add("https://github.com/$owner/$repo/releases/latest")
+                }
+            }
+            for (htmlUrl in htmlCandidates) {
+                val resolvedFromHtml = runCatching {
+                    val req = Request.Builder()
+                        .url(htmlUrl)
+                        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AERM-AMS")
+                        .header("Cache-Control", "no-cache")
+                        .get()
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val finalUrl = resp.request.url.toString()
+                        val html = resp.body?.string().orEmpty()
+                        githubApkHrefRegex.find(html)?.groupValues?.getOrNull(1)?.let { href ->
+                            return@use "https://github.com$href"
+                        }
+                        // If /releases/latest redirected to /releases/tag/<resolvedTag>, check its expanded_assets
+                        val redirectedTag = githubReleaseTagRegex.find(finalUrl)?.groupValues?.getOrNull(3)
+                        if (!redirectedTag.isNullOrBlank() && tag.isNullOrBlank()) {
+                            val expReq = Request.Builder()
+                                .url("https://github.com/$owner/$repo/releases/expanded_assets/$redirectedTag")
+                                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AERM-AMS")
+                                .get()
+                                .build()
+                            client.newCall(expReq).execute().use { expResp ->
+                                if (!expResp.isSuccessful) return@use null
+                                val expHtml = expResp.body?.string().orEmpty()
+                                githubApkHrefRegex.find(expHtml)?.groupValues?.getOrNull(1)?.let { href ->
+                                    return@use "https://github.com$href"
+                                }
+                            }
+                        }
+                        null
+                    }
+                }.getOrNull()
+                if (!resolvedFromHtml.isNullOrBlank()) {
+                    return@withContext resolvedFromHtml
+                }
             }
         }
 
