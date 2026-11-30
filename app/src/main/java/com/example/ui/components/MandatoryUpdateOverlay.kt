@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -40,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,7 +55,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.MandatoryUpdateInfo
+import com.example.core.OtaUpdateManager
 import com.example.ui.theme.LocalAermColors
+import kotlinx.coroutines.launch
 
 /**
  * Non-dismissible full-screen mandatory OTA update gate.
@@ -68,9 +72,11 @@ fun MandatoryUpdateOverlay(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
     val aermColors = LocalAermColors.current
     var copiedHash by remember { mutableStateOf(false) }
     var copiedUrl by remember { mutableStateOf(false) }
+    var isResolvingDownload by remember { mutableStateOf(false) }
 
     // Permanently absorb back presses so this mandatory update gate cannot be bypassed
     BackHandler(enabled = true) {}
@@ -283,20 +289,30 @@ fun MandatoryUpdateOverlay(
                     }
 
                     Button(
+                        enabled = !isResolvingDownload,
                         onClick = {
-                            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(normalizedApkUrl)).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            val launched = runCatching {
-                                context.startActivity(viewIntent)
-                            }.isSuccess
-                            if (!launched) {
-                                runCatching {
-                                    context.startActivity(
-                                        Intent.createChooser(viewIntent, "Open Update Download Link").apply {
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        }
-                                    )
+                            if (isResolvingDownload) return@Button
+                            scope.launch {
+                                isResolvingDownload = true
+                                val directDownloadUrl = try {
+                                    OtaUpdateManager.resolveDirectApkDownloadUrl(normalizedApkUrl)
+                                } finally {
+                                    isResolvingDownload = false
+                                }
+                                val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(directDownloadUrl)).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                val launched = runCatching {
+                                    context.startActivity(viewIntent)
+                                }.isSuccess
+                                if (!launched) {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent.createChooser(viewIntent, "Open Update Download Link").apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         },
@@ -305,15 +321,29 @@ fun MandatoryUpdateOverlay(
                             .height(52.dp)
                             .testTag("mandatory_update_now_button")
                     ) {
-                        Icon(Icons.Outlined.Download, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Update Now (Download APK)", fontWeight = FontWeight.Bold)
+                        if (isResolvingDownload) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text("Starting Direct Download…", fontWeight = FontWeight.Bold)
+                        } else {
+                            Icon(Icons.Outlined.Download, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Update Now (Download APK)", fontWeight = FontWeight.Bold)
+                        }
                     }
 
                     OutlinedButton(
+                        enabled = !isResolvingDownload,
                         onClick = {
-                            clipboard.setText(AnnotatedString(normalizedApkUrl))
-                            copiedUrl = true
+                            scope.launch {
+                                val directDownloadUrl = OtaUpdateManager.resolveDirectApkDownloadUrl(normalizedApkUrl)
+                                clipboard.setText(AnnotatedString(directDownloadUrl))
+                                copiedUrl = true
+                            }
                         },
                         modifier = Modifier
                             .fillMaxWidth()

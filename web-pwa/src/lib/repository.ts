@@ -13,7 +13,7 @@ import {
   query,
   where,
 } from 'firebase/firestore';
-import { auth, db } from './firebase';
+import { auth, db, diagnoseFirestoreConnectivity } from './firebase';
 import {
   WORKSPACE_ID,
   DESIGNATED_OWNER_EMAIL,
@@ -157,16 +157,35 @@ export async function claimMemberSlot(params: {
     throw new Error('Enter a valid Member ID (at least 2 alphanumeric characters, e.g. AERM-01).');
   }
 
-  let slotRef = doc(database, 'workspaces', WORKSPACE_ID, 'memberSlots', normalized);
-  let slotSnap = await getDoc(slotRef);
-  if (!slotSnap.exists() && trimmed !== normalized && /^[A-Za-z0-9-]{2,40}$/.test(trimmed)) {
-    const exactRef = doc(database, 'workspaces', WORKSPACE_ID, 'memberSlots', trimmed);
-    const exactSnap = await getDoc(exactRef);
-    if (exactSnap.exists()) {
-      slotRef = exactRef;
-      slotSnap = exactSnap;
+  const fetchSlot = async () => {
+    const primaryRef = doc(database, 'workspaces', WORKSPACE_ID, 'memberSlots', normalized);
+    const primarySnap = await getDoc(primaryRef);
+    if (primarySnap.exists()) {
+      return { ref: primaryRef, snap: primarySnap };
     }
+    if (trimmed !== normalized && /^[A-Za-z0-9-]{2,40}$/.test(trimmed)) {
+      const exactRef = doc(database, 'workspaces', WORKSPACE_ID, 'memberSlots', trimmed);
+      const exactSnap = await getDoc(exactRef);
+      if (exactSnap.exists()) {
+        return { ref: exactRef, snap: exactSnap };
+      }
+    }
+    return { ref: primaryRef, snap: primarySnap };
+  };
+
+  let slotResult: Awaited<ReturnType<typeof fetchSlot>>;
+  try {
+    slotResult = await fetchSlot();
+  } catch (err: unknown) {
+    const rawMsg = err instanceof Error ? err.message : 'Could not reach AERM Firestore.';
+    if (/offline|unavailable/i.test(rawMsg)) {
+      const diag = await diagnoseFirestoreConnectivity().catch(() => null);
+      if (diag) throw new Error(diag);
+    }
+    throw err;
   }
+  const slotRef = slotResult.ref;
+  const slotSnap = slotResult.snap;
   if (!slotSnap.exists()) {
     throw new Error(
       `Member ID "${trimmed}" was not found in AERM. Check the exact ID in Admin Console -> Invites, or sign in with the Google account already registered on Android.`

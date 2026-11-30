@@ -19,8 +19,8 @@ android {
         applicationId = "com.aistudio.aerm.k9x4m2"
         minSdk = 24
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.6"
+        versionCode = 9
+        versionName = "1.7"
         manifestPlaceholders["appLabel"] = "AMS v$versionName"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

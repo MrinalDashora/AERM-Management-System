@@ -1,7 +1,14 @@
 import React, { createContext, useContext, useEffect, useMemo, useState, useCallback } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
-import { auth, db, isFirebaseConfigured, registerWebPushToken, unregisterWebPushToken } from '../lib/firebase';
+import { collection, doc, getDocFromServer, onSnapshot, query, where } from 'firebase/firestore';
+import {
+  auth,
+  db,
+  diagnoseFirestoreConnectivity,
+  isFirebaseConfigured,
+  registerWebPushToken,
+  unregisterWebPushToken,
+} from '../lib/firebase';
 import { touchLastSeen } from '../lib/repository';
 import {
   WORKSPACE_ID,
@@ -157,25 +164,53 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
       )
     );
 
+    let cancelled = false;
+    const memberRef = doc(firestore, 'workspaces', WORKSPACE_ID, 'memberships', user.uid);
+
+    // Explicitly verify membership from the server so an empty offline cache snapshot
+    // never falsely sends an existing member to the "Activate Your Member ID" screen.
+    getDocFromServer(memberRef)
+      .then((snap) => {
+        if (cancelled) return;
+        setSyncError(null);
+        setMyMembership(snap.exists() ? ({ id: snap.id, ...snap.data() } as WorkspaceMembership) : null);
+        setMembershipLoaded(true);
+      })
+      .catch(async (err: unknown) => {
+        if (cancelled) return;
+        const rawMsg = err instanceof Error ? err.message : 'Could not reach AERM Firestore database.';
+        const diag = await diagnoseFirestoreConnectivity().catch(() => null);
+        if (cancelled) return;
+        setSyncError(diag || rawMsg);
+        setMembershipLoaded(true);
+      });
+
     unsubs.push(
       onSnapshot(
-        doc(firestore, 'workspaces', WORKSPACE_ID, 'memberships', user.uid),
+        memberRef,
         (snap) => {
+          // Ignore empty offline cache emissions before server responds
+          if (!snap.exists() && snap.metadata.fromCache) return;
           setSyncError(null);
           setMyMembership(snap.exists() ? ({ id: snap.id, ...snap.data() } as WorkspaceMembership) : null);
           setMembershipLoaded(true);
         },
-        (err) => {
+        async (err) => {
           console.error('[AERM] membership listener error:', err);
+          const diag = await diagnoseFirestoreConnectivity().catch(() => null);
+          if (cancelled) return;
           setSyncError(
-            `${err.code ? `[${err.code}] ` : ''}${err.message || 'Could not reach AERM Firestore database.'}`
+            diag || `${err.code ? `[${err.code}] ` : ''}${err.message || 'Could not reach AERM Firestore database.'}`
           );
           setMembershipLoaded(true);
         }
       )
     );
 
-    return () => unsubs.forEach((u) => u());
+    return () => {
+      cancelled = true;
+      unsubs.forEach((u) => u());
+    };
   }, [user, syncEpoch]);
 
   const isOwner = useMemo(() => {

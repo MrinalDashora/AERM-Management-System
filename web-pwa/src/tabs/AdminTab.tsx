@@ -84,8 +84,8 @@ export const AdminTab: React.FC = () => {
   const [pushUrl, setPushUrl] = useState(
     systemConfig?.pushApiBaseUrl || (typeof window !== 'undefined' ? window.location.origin : '')
   );
-  const [verName, setVerName] = useState(systemConfig?.latestVersionName || '1.6');
-  const [verCode, setVerCode] = useState(String(systemConfig?.latestVersionCode || 8));
+  const [verName, setVerName] = useState(systemConfig?.latestVersionName || '1.7');
+  const [verCode, setVerCode] = useState(String(systemConfig?.latestVersionCode || 9));
   const [minVerCode, setMinVerCode] = useState(String(systemConfig?.minSupportedVersionCode || 1));
   const [mandatoryUpd, setMandatoryUpd] = useState(Boolean(systemConfig?.mandatoryUpdate));
   const [apkUrl, setApkUrl] = useState(systemConfig?.apkDownloadUrl || '');
@@ -248,7 +248,7 @@ export const AdminTab: React.FC = () => {
       await updateSystemOtaAndPush({
         pushApiBaseUrl: pushUrl,
         latestVersionName: verName,
-        latestVersionCode: Number(verCode) || 8,
+        latestVersionCode: Number(verCode) || 9,
         minSupportedVersionCode: Number(minVerCode) || 1,
         mandatoryUpdate: mandatoryUpd,
         apkDownloadUrl: apkUrl,
@@ -750,7 +750,7 @@ export const AdminTab: React.FC = () => {
                 <label className="block text-xs font-semibold mb-1">APK / Drive Download URL</label>
                 <input
                   className="aerm-input text-xs"
-                  placeholder="https://github.com/.../AERM-AMS-v1.6.apk"
+                  placeholder="https://github.com/.../AERM-AMS-v1.7.apk"
                   value={apkUrl}
                   onChange={(e) => setApkUrl(e.target.value)}
                 />

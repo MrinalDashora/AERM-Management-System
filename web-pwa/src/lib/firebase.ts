@@ -10,6 +10,7 @@ import {
 import {
   getFirestore,
   initializeFirestore,
+  enableNetwork,
   doc,
   getDoc,
   setDoc,
@@ -19,27 +20,38 @@ import {
 } from 'firebase/firestore';
 import { getMessaging, getToken, isSupported, onMessage, type Messaging } from 'firebase/messaging';
 
+function cleanEnv(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw.trim().replace(/^["']+|["',;]+$/g, '').trim();
+}
+
+const DEFAULT_PROJECT_ID = 'gen-lang-client-0870955340';
+const DEFAULT_DATABASE_ID = 'ai-studio-android-aerm-e0851636-18b4-4d67-b75a-f616adeca3fe';
+
+const envDatabaseId = cleanEnv(import.meta.env.VITE_FIRESTORE_DATABASE_ID as string | undefined);
 export const FIRESTORE_DATABASE_ID =
-  (import.meta.env.VITE_FIRESTORE_DATABASE_ID as string | undefined)?.trim() ||
-  'ai-studio-android-aerm-e0851636-18b4-4d67-b75a-f616adeca3fe';
+  !envDatabaseId || envDatabaseId === '(default)' || envDatabaseId === 'default'
+    ? DEFAULT_DATABASE_ID
+    : envDatabaseId;
 
 const firebaseConfig = {
-  apiKey: (import.meta.env.VITE_FIREBASE_API_KEY as string | undefined)?.trim() || '',
+  apiKey: cleanEnv(import.meta.env.VITE_FIREBASE_API_KEY as string | undefined),
   authDomain:
-    (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined)?.trim() ||
-    'gen-lang-client-0870955340.firebaseapp.com',
+    cleanEnv(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined) ||
+    `${DEFAULT_PROJECT_ID}.firebaseapp.com`,
   projectId:
-    (import.meta.env.VITE_FIREBASE_PROJECT_ID as string | undefined)?.trim() ||
-    'gen-lang-client-0870955340',
+    cleanEnv(import.meta.env.VITE_FIREBASE_PROJECT_ID as string | undefined) ||
+    DEFAULT_PROJECT_ID,
   storageBucket:
-    (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET as string | undefined)?.trim() ||
-    'gen-lang-client-0870955340.firebasestorage.app',
+    cleanEnv(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET as string | undefined) ||
+    `${DEFAULT_PROJECT_ID}.firebasestorage.app`,
   messagingSenderId:
-    (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined)?.trim() ||
+    cleanEnv(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined) ||
     '498955654782',
-  appId: (import.meta.env.VITE_FIREBASE_APP_ID as string | undefined)?.trim() || '',
+  appId: cleanEnv(import.meta.env.VITE_FIREBASE_APP_ID as string | undefined),
 };
 
+export const firebaseProjectId = firebaseConfig.projectId;
 export const isFirebaseConfigured = Boolean(firebaseConfig.apiKey && firebaseConfig.appId);
 
 let appInstance: FirebaseApp | null = null;
@@ -49,22 +61,66 @@ let dbInstance: Firestore | null = null;
 if (isFirebaseConfigured) {
   appInstance = initializeApp(firebaseConfig);
   authInstance = getAuth(appInstance);
-  // CRITICAL: Connect to the exact named Firestore database shared with AERM Android
-  // Auto-detect long polling prevents hangs behind AdBlockers, corporate proxies, or Safari ITP.
+  // CRITICAL: Connect to the exact named Firestore database shared with AERM Android.
+  // Force HTTP long-polling so Adblock Plus (ABP), Safari ITP, proxies, and QUIC firewalls
+  // cannot stall Firestore WebChannel into "Failed to get document because the client is offline."
   try {
     dbInstance = initializeFirestore(
       appInstance,
-      { experimentalAutoDetectLongPolling: true },
+      { experimentalForceLongPolling: true },
       FIRESTORE_DATABASE_ID
     );
   } catch {
     dbInstance = getFirestore(appInstance, FIRESTORE_DATABASE_ID);
+  }
+  if (dbInstance) {
+    enableNetwork(dbInstance).catch(() => {});
   }
 }
 
 export const firebaseApp = appInstance;
 export const auth = authInstance;
 export const db = dbInstance;
+
+/**
+ * Runs a direct authenticated REST probe against Cloud Firestore to explain
+ * why the Web SDK reported "client is offline" (AdBlocker, wrong project/db ID,
+ * API key restriction, or App Check).
+ */
+export async function diagnoseFirestoreConnectivity(): Promise<string | null> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'Your device appears offline. Check your internet connection and tap Retry Sync.';
+  }
+  const currentUser = auth?.currentUser;
+  if (!currentUser) return null;
+  try {
+    const idToken = await currentUser.getIdToken();
+    const url =
+      `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}` +
+      `/databases/${encodeURIComponent(FIRESTORE_DATABASE_ID)}/documents/systemConfig/global`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    if (res.ok || res.status === 404) {
+      // Server IS reachable over HTTPS; browser extension or proxy is likely interfering with SDK transport
+      return null;
+    }
+    const bodyText = await res.text().catch(() => '');
+    let googleMsg = '';
+    try {
+      const parsed = JSON.parse(bodyText) as { error?: { message?: string; status?: string } };
+      googleMsg = parsed?.error?.message || parsed?.error?.status || '';
+    } catch {
+      googleMsg = bodyText.slice(0, 180);
+    }
+    return `Firestore server returned HTTP ${res.status} (${googleMsg || 'Access blocked'}) for project "${firebaseConfig.projectId}" / db "${FIRESTORE_DATABASE_ID}".`;
+  } catch {
+    return 'Browser extension (like Adblock Plus / ABP) or network firewall is blocking firestore.googleapis.com. Pause Adblock Plus for this site or test in Incognito, then tap Retry Sync.';
+  }
+}
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -117,7 +173,7 @@ const LOCAL_TOKEN_DOC_KEY = 'aerm_web_push_doc_id';
 
 export async function registerWebPushToken(uid: string): Promise<{ enabled: boolean; reason?: string }> {
   if (!firebaseApp || !db) return { enabled: false, reason: 'Firebase not configured' };
-  const vapidKey = (import.meta.env.VITE_FIREBASE_VAPID_KEY as string | undefined)?.trim();
+  const vapidKey = cleanEnv(import.meta.env.VITE_FIREBASE_VAPID_KEY as string | undefined);
   if (!vapidKey) {
     return { enabled: false, reason: 'Add VITE_FIREBASE_VAPID_KEY in Vercel to enable Web Push.' };
   }

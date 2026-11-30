@@ -118,6 +118,7 @@ jobs:
 
             - **Installed App Name:** `AMS v${{ steps.pkg.outputs.version_name }}`
             - **APK File:** `${{ steps.pkg.outputs.apk_file }}`
+            - **Direct Auto-Download APK URL (paste in Admin Console):** `https://github.com/${{ github.repository }}/releases/download/v${{ steps.pkg.outputs.version_name }}-code${{ steps.pkg.outputs.version_code }}-b${{ steps.pkg.outputs.build_num }}/${{ steps.pkg.outputs.apk_file }}`
             - **Admin Console → Latest Version:** `${{ steps.pkg.outputs.version_name }}`
             - **Admin Console → Version Code:** `${{ steps.pkg.outputs.version_code }}`
             - **APK SHA-256:** `${{ steps.pkg.outputs.sha256 }}`
