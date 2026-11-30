@@ -185,15 +185,16 @@ private fun AermRootApp() {
         var launchCanAdminBypass by remember(uid) { mutableStateOf(false) }
         var launchOtaBypassed by remember(uid) { mutableStateOf(false) }
         LaunchedEffect(uid) {
-            val sysCfg = repository.getSystemConfig().getOrNull()
-            val updateInfo = OtaUpdateManager.checkForMandatoryUpdate(sysCfg)
-            launchMandatoryUpdate = updateInfo
-            if (updateInfo != null) {
-                val isOwnerUser = sysCfg?.ownerUid == uid ||
-                    sysCfg?.ownerEmail.equals(email, ignoreCase = true) ||
-                    email.equals(BuildConfig.OWNER_EMAIL.trim(), ignoreCase = true)
-                val membership = repository.getMyWorkspaceMembership(WorkspaceId.AERM_MAIN.id, uid).getOrNull()
-                launchCanAdminBypass = isOwnerUser || (membership?.isAdminOrOwner() == true)
+            repository.observeSystemConfig().collect { sysCfg ->
+                val updateInfo = OtaUpdateManager.checkForMandatoryUpdate(sysCfg)
+                launchMandatoryUpdate = updateInfo
+                if (updateInfo != null) {
+                    val isOwnerUser = sysCfg?.ownerUid == uid ||
+                        sysCfg?.ownerEmail.equals(email, ignoreCase = true) ||
+                        email.equals(BuildConfig.OWNER_EMAIL.trim(), ignoreCase = true)
+                    val membership = repository.getMyWorkspaceMembership(WorkspaceId.AERM_MAIN.id, uid).getOrNull()
+                    launchCanAdminBypass = isOwnerUser || (membership?.isAdminOrOwner() == true)
+                }
             }
         }
 

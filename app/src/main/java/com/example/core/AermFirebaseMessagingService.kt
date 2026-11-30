@@ -46,6 +46,10 @@ class AermFirebaseMessagingService : FirebaseMessagingService() {
         if (title.isBlank() && body.isBlank()) return
 
         val type = data["type"]?.trim().orEmpty()
+        val referenceId = data["referenceId"]?.trim().orEmpty()
+        if (OtaUpdateManager.isNotificationForInstalledOrOlderVersion(type, referenceId, title, body)) {
+            return
+        }
         val notifId = data["notificationId"]?.trim()?.takeIf { it.isNotBlank() }
             ?: remoteMessage.messageId?.trim()?.takeIf { it.isNotBlank() }
             ?: "fcm_${System.currentTimeMillis()}"

@@ -668,7 +668,34 @@ class WorkspaceViewModel(
                                 sessionPreferences?.markNotificationsDelivered(staleIds)
                             }
                         }
-                        val unseen = unread.filter { it.id !in deliveredLocal }
+                        val staleOtaNotifs = unread.filter { notif ->
+                            OtaUpdateManager.isNotificationForInstalledOrOlderVersion(
+                                type = notif.type,
+                                referenceId = notif.referenceId,
+                                title = notif.title,
+                                body = notif.body
+                            )
+                        }
+                        if (staleOtaNotifs.isNotEmpty()) {
+                            val wsId = _activeWorkspaceId.value.id
+                            val staleOtaIds = staleOtaNotifs.map { it.id }
+                            deliveredLocal.addAll(staleOtaIds)
+                            sessionPreferences?.markNotificationsDelivered(staleOtaIds)
+                            staleOtaNotifs.forEach { notif ->
+                                launch {
+                                    repository.markNotificationRead(wsId, notif.id)
+                                }
+                            }
+                        }
+                        val unseen = unread.filter { notif ->
+                            notif.id !in deliveredLocal &&
+                                !OtaUpdateManager.isNotificationForInstalledOrOlderVersion(
+                                    type = notif.type,
+                                    referenceId = notif.referenceId,
+                                    title = notif.title,
+                                    body = notif.body
+                                )
+                        }
                         if (unseen.isNotEmpty()) {
                             unseen.forEach { notif ->
                                 val channelId = when (notif.type) {
@@ -2647,7 +2674,8 @@ class WorkspaceViewModel(
                             workspaceId = ws.id,
                             recipientUids = memberUids,
                             versionLabel = versionLabel,
-                            apkDownloadUrl = cleanUrl
+                            apkDownloadUrl = cleanUrl,
+                            versionCode = latestVersionCode
                         )
                     }
 

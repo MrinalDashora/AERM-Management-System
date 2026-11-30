@@ -116,6 +116,7 @@ jobs:
           body: |
             Direct signed Release APK for **AERM AMS v${{ steps.pkg.outputs.version_name }}** (`versionCode = ${{ steps.pkg.outputs.version_code }}`, Build #${{ steps.pkg.outputs.build_num }}).
 
+            - **Installed App Name:** `AMS v${{ steps.pkg.outputs.version_name }}`
             - **APK File:** `${{ steps.pkg.outputs.apk_file }}`
             - **Admin Console → Latest Version:** `${{ steps.pkg.outputs.version_name }}`
             - **Admin Console → Version Code:** `${{ steps.pkg.outputs.version_code }}`

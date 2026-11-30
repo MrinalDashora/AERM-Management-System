@@ -526,7 +526,8 @@ class AermRepository(
         workspaceId: String,
         recipientUids: List<String>,
         versionLabel: String,
-        apkDownloadUrl: String
+        apkDownloadUrl: String,
+        versionCode: Long = 0L
     ): Result<Int> {
         val senderUid = requireUserId()
         val (ownerUid, _) = resolveOwnerAndPushConfig()
@@ -539,6 +540,11 @@ class AermRepository(
             val col = db.collection("workspaces").document(workspaceId).collection("notifications")
             val title = "App Update Available ($versionLabel)".take(140)
             val body = "Please update AERM AMS to $versionLabel. Download link: ${apkDownloadUrl.trim()}".take(600)
+            val otaRefId = if (versionCode > 0L) {
+                "ota_code_${versionCode}_$versionLabel".take(128)
+            } else {
+                "ota_$versionLabel".take(128)
+            }
             var sent = 0
             cleanTargets.forEach { targetUid ->
                 runCatching {
@@ -551,7 +557,7 @@ class AermRepository(
                             "type" to "system",
                             "title" to title,
                             "body" to body,
-                            "referenceId" to "ota_$versionLabel".take(128),
+                            "referenceId" to otaRefId,
                             "isRead" to false,
                             "createdAt" to FieldValue.serverTimestamp(),
                             "updatedAt" to FieldValue.serverTimestamp()
@@ -565,7 +571,7 @@ class AermRepository(
                 title = title,
                 body = body,
                 type = "system",
-                referenceId = "ota_$versionLabel"
+                referenceId = otaRefId
             )
             Result.success(sent)
         } catch (e: CancellationException) {

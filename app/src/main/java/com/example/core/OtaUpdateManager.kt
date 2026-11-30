@@ -13,7 +13,7 @@ import java.util.concurrent.TimeUnit
 
 @Serializable
 data class OtaManifestJson(
-    @SerialName("app_name") val appName: String = "AERM",
+    @SerialName("app_name") val appName: String = "AMS",
     @SerialName("latest_version") val latestVersion: String = "",
     @SerialName("version_code") val versionCode: Long = 0L,
     @SerialName("minimum_supported_version") val minimumSupportedVersion: Long = 0L,
@@ -51,10 +51,114 @@ object OtaUpdateManager {
             .build()
     }
 
+    private val otaCodeRegex = Regex("""(?i)(?:ota_code_|build\s+|code\s*)(\d+)""")
+    private val semVerInTextRegex = Regex("""(?i)(?:ota_(?:code_\d+_)?v?|v)(\d+(?:\.\d+)+)""")
+
+    /**
+     * Compares two dot-separated semantic version strings (e.g. "1.6" vs "1.5", "1.10" vs "1.9").
+     * Returns > 0 if [remote] is newer than [current], 0 if equal, < 0 if [remote] is older,
+     * or null if either string is not a valid numeric version.
+     */
+    fun compareSemVer(remote: String, current: String): Int? {
+        val rParts = parseSemVerParts(remote) ?: return null
+        val cParts = parseSemVerParts(current) ?: return null
+        val maxLen = maxOf(rParts.size, cParts.size)
+        for (i in 0 until maxLen) {
+            val rv = rParts.getOrElse(i) { 0 }
+            val cv = cParts.getOrElse(i) { 0 }
+            if (rv != cv) return rv.compareTo(cv)
+        }
+        return 0
+    }
+
+    private fun parseSemVerParts(raw: String): List<Int>? {
+        val cleaned = raw.trim().removePrefix("v").removePrefix("V").substringBefore("-").trim()
+        if (cleaned.isBlank()) return null
+        val parts = cleaned.split(".")
+        if (parts.isEmpty()) return null
+        val nums = parts.map { it.toIntOrNull() ?: return null }
+        return nums
+    }
+
+    /**
+     * Determines whether an OTA release should trigger the mandatory update overlay on this device.
+     * Prevents false "Please update app" lockouts after the user has already installed the matching
+     * (or a newer) versionName, even if an admin mistyped versionCode in Firestore.
+     */
+    private fun shouldRequireUpdate(
+        remoteVersionName: String,
+        remoteVersionCode: Long,
+        minSupportedVersionCode: Long,
+        mandatoryUpdate: Boolean,
+        apkUrl: String,
+        currentName: String,
+        currentCode: Int
+    ): Boolean {
+        if (apkUrl.isBlank()) return false
+
+        val cleanRemoteName = remoteVersionName.trim().removePrefix("v").removePrefix("V")
+        val semVerCmp = compareSemVer(cleanRemoteName, currentName)
+
+        // If the installed versionName is ALREADY equal to or newer than the published release name,
+        // the user has already updated — never trap them in a mandatory update loop.
+        if (semVerCmp != null && semVerCmp <= 0) {
+            return false
+        }
+
+        val isNewerByVersionOrCode = if (semVerCmp != null) {
+            // Remote semver is strictly newer than installed semver
+            remoteVersionCode <= 0L || remoteVersionCode > currentCode
+        } else {
+            remoteVersionCode > currentCode
+        }
+
+        if (!isNewerByVersionOrCode) return false
+
+        return mandatoryUpdate || (minSupportedVersionCode > 0L && currentCode < minSupportedVersionCode)
+    }
+
+    /**
+     * Returns true when a notification is an OTA "Please update app" alert targeting a version
+     * that is ALREADY installed on this device (or older), so stale update notifications are
+     * immediately silenced and auto-marked as read after installing an update.
+     */
+    fun isNotificationForInstalledOrOlderVersion(
+        type: String,
+        referenceId: String,
+        title: String,
+        body: String,
+        currentName: String = BuildConfig.VERSION_NAME,
+        currentCode: Int = BuildConfig.VERSION_CODE
+    ): Boolean {
+        val ref = referenceId.trim()
+        val isOtaNotif = ref.startsWith("ota_", ignoreCase = true) ||
+            title.contains("App Update Available", ignoreCase = true) ||
+            body.contains("Please update AERM", ignoreCase = true) ||
+            body.contains("Please update the app", ignoreCase = true)
+        if (!isOtaNotif) return false
+
+        val combined = "$ref $title $body"
+
+        val targetSemVer = semVerInTextRegex.find(combined)?.groupValues?.getOrNull(1)
+        if (!targetSemVer.isNullOrBlank()) {
+            val cmp = compareSemVer(targetSemVer, currentName)
+            if (cmp != null) {
+                return cmp <= 0
+            }
+        }
+
+        val targetCode = otaCodeRegex.find(combined)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        if (targetCode != null && targetCode > 0L) {
+            return targetCode <= currentCode
+        }
+
+        return false
+    }
+
     /**
      * Checks BOTH GitHub Releases version.json (if configured in [SystemConfig.otaManifestUrl])
      * AND the direct Admin Console Firestore release config in [SystemConfig].
-     * Returns [MandatoryUpdateInfo] if a newer version is available and mandatory
+     * Returns [MandatoryUpdateInfo] if a genuinely newer version is available and mandatory
      * (or if installed versionCode < minSupportedVersionCode).
      */
     suspend fun checkForMandatoryUpdate(systemConfig: SystemConfig?): MandatoryUpdateInfo? {
@@ -65,64 +169,74 @@ object OtaUpdateManager {
         val candidates = mutableListOf<MandatoryUpdateInfo>()
 
         // 1. Direct Firestore Admin Console release config
-        if (systemConfig.latestVersionCode > currentCode && systemConfig.apkDownloadUrl.isNotBlank()) {
-            val mustUpdate = systemConfig.mandatoryUpdate ||
-                (systemConfig.minSupportedVersionCode > 0L && currentCode < systemConfig.minSupportedVersionCode)
-            if (mustUpdate) {
-                val parsedNotes = systemConfig.releaseNotes
-                    .lines()
-                    .map { it.trim().removePrefix("-").removePrefix("•").trim() }
-                    .filter { it.isNotBlank() }
-                candidates.add(
-                    MandatoryUpdateInfo(
-                        appName = "AERM",
-                        currentVersionName = currentName,
-                        currentVersionCode = currentCode,
-                        latestVersionName = systemConfig.latestVersionName
-                            .trim()
-                            .removePrefix("v")
-                            .removePrefix("V")
-                            .ifBlank { systemConfig.latestVersionCode.toString() },
-                        latestVersionCode = systemConfig.latestVersionCode,
-                        minSupportedVersionCode = systemConfig.minSupportedVersionCode,
-                        isMandatory = true,
-                        releaseNotes = parsedNotes,
-                        apkUrl = systemConfig.apkDownloadUrl.trim(),
-                        sha256 = systemConfig.apkSha256.trim(),
-                        sourceLabel = "Admin Console"
-                    )
+        if (shouldRequireUpdate(
+                remoteVersionName = systemConfig.latestVersionName,
+                remoteVersionCode = systemConfig.latestVersionCode,
+                minSupportedVersionCode = systemConfig.minSupportedVersionCode,
+                mandatoryUpdate = systemConfig.mandatoryUpdate,
+                apkUrl = systemConfig.apkDownloadUrl,
+                currentName = currentName,
+                currentCode = currentCode
+            )
+        ) {
+            val parsedNotes = systemConfig.releaseNotes
+                .lines()
+                .map { it.trim().removePrefix("-").removePrefix("•").trim() }
+                .filter { it.isNotBlank() }
+            candidates.add(
+                MandatoryUpdateInfo(
+                    appName = "AMS",
+                    currentVersionName = currentName,
+                    currentVersionCode = currentCode,
+                    latestVersionName = systemConfig.latestVersionName
+                        .trim()
+                        .removePrefix("v")
+                        .removePrefix("V")
+                        .ifBlank { systemConfig.latestVersionCode.toString() },
+                    latestVersionCode = systemConfig.latestVersionCode,
+                    minSupportedVersionCode = systemConfig.minSupportedVersionCode,
+                    isMandatory = true,
+                    releaseNotes = parsedNotes,
+                    apkUrl = systemConfig.apkDownloadUrl.trim(),
+                    sha256 = systemConfig.apkSha256.trim(),
+                    sourceLabel = "Admin Console"
                 )
-            }
+            )
         }
 
         // 2. GitHub Releases / Self-hosted version.json manifest
         val manifestUrl = systemConfig.otaManifestUrl.trim()
         if (manifestUrl.startsWith("https://", ignoreCase = true)) {
             val manifest = fetchManifest(manifestUrl)
-            if (manifest != null && manifest.versionCode > currentCode && manifest.apkUrl.isNotBlank()) {
-                val mustUpdate = manifest.mandatoryUpdate ||
-                    (manifest.minimumSupportedVersion > 0L && currentCode < manifest.minimumSupportedVersion)
-                if (mustUpdate) {
-                    candidates.add(
-                        MandatoryUpdateInfo(
-                            appName = manifest.appName.ifBlank { "AERM" },
-                            currentVersionName = currentName,
-                            currentVersionCode = currentCode,
-                            latestVersionName = manifest.latestVersion
-                                .trim()
-                                .removePrefix("v")
-                                .removePrefix("V")
-                                .ifBlank { manifest.versionCode.toString() },
-                            latestVersionCode = manifest.versionCode,
-                            minSupportedVersionCode = manifest.minimumSupportedVersion,
-                            isMandatory = true,
-                            releaseNotes = manifest.releaseNotes.filter { it.isNotBlank() },
-                            apkUrl = manifest.apkUrl.trim(),
-                            sha256 = manifest.sha256.trim(),
-                            sourceLabel = "Release Manifest"
-                        )
+            if (manifest != null && shouldRequireUpdate(
+                    remoteVersionName = manifest.latestVersion,
+                    remoteVersionCode = manifest.versionCode,
+                    minSupportedVersionCode = manifest.minimumSupportedVersion,
+                    mandatoryUpdate = manifest.mandatoryUpdate,
+                    apkUrl = manifest.apkUrl,
+                    currentName = currentName,
+                    currentCode = currentCode
+                )
+            ) {
+                candidates.add(
+                    MandatoryUpdateInfo(
+                        appName = manifest.appName.ifBlank { "AMS" },
+                        currentVersionName = currentName,
+                        currentVersionCode = currentCode,
+                        latestVersionName = manifest.latestVersion
+                            .trim()
+                            .removePrefix("v")
+                            .removePrefix("V")
+                            .ifBlank { manifest.versionCode.toString() },
+                        latestVersionCode = manifest.versionCode,
+                        minSupportedVersionCode = manifest.minimumSupportedVersion,
+                        isMandatory = true,
+                        releaseNotes = manifest.releaseNotes.filter { it.isNotBlank() },
+                        apkUrl = manifest.apkUrl.trim(),
+                        sha256 = manifest.sha256.trim(),
+                        sourceLabel = "Release Manifest"
                     )
-                }
+                )
             }
         }
 

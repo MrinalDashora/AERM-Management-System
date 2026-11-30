@@ -126,7 +126,14 @@ class BackgroundNotificationSyncWorker(
                 val delivered = prefs.getDeliveredNotificationIds()
                 val cutoffMs = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
                 val unseen = unread.filter { notif ->
-                    notif.id !in delivered && (notif.createdAt?.toDate()?.time ?: System.currentTimeMillis()) >= cutoffMs
+                    notif.id !in delivered &&
+                        (notif.createdAt?.toDate()?.time ?: System.currentTimeMillis()) >= cutoffMs &&
+                        !OtaUpdateManager.isNotificationForInstalledOrOlderVersion(
+                            type = notif.type,
+                            referenceId = notif.referenceId,
+                            title = notif.title,
+                            body = notif.body
+                        )
                 }
                 if (unseen.isNotEmpty()) {
                     unseen.forEach { notif ->

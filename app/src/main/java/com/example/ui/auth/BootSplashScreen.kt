@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
 import com.example.R
 import com.example.ui.theme.InterFamily
 import com.example.ui.theme.PlusJakartaSansFamily
@@ -158,6 +159,22 @@ fun BootSplashScreen(
                     .alpha(titleAlpha.value)
                     .graphicsLayer { translationY = titleOffsetY.value }
                     .testTag("boot_ams_title")
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = "v${BuildConfig.VERSION_NAME}",
+                fontFamily = InterFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 13.sp,
+                letterSpacing = 2.sp,
+                color = glowCyan.copy(alpha = 0.9f),
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .alpha(titleAlpha.value)
+                    .graphicsLayer { translationY = titleOffsetY.value }
+                    .testTag("boot_ams_version")
             )
         }
 

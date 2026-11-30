@@ -72,6 +72,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.model.MemberRole
 import com.example.data.model.MemberSlot
@@ -132,7 +133,7 @@ fun GoogleSignInLandingScreen(
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Text(
-                                    text = stringResource(id = R.string.app_name),
+                                    text = "${stringResource(id = R.string.app_name)} v${BuildConfig.VERSION_NAME}",
                                     style = MaterialTheme.typography.headlineLarge,
                                     fontWeight = FontWeight.Bold,
                                     textAlign = TextAlign.Center
@@ -267,7 +268,7 @@ fun AuthGateScreen(
                             .clip(CircleShape)
                     )
                     Text(
-                        text = stringResource(id = R.string.app_name),
+                        text = "${stringResource(id = R.string.app_name)} v${BuildConfig.VERSION_NAME}",
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold
                     )
