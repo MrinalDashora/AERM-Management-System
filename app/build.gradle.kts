@@ -83,6 +83,10 @@ android {
     }
 }
 
+base {
+    archivesName.set("AERM-AMS-v${android.defaultConfig.versionName}-code${android.defaultConfig.versionCode}")
+}
+
 // Secrets Gradle Plugin
 secrets {
     propertiesFileName = ".env"

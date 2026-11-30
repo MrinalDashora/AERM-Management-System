@@ -88,7 +88,7 @@ jobs:
           VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
           VERSION_CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts)
           BUILD_NUM="${GITHUB_RUN_NUMBER}"
-          SRC_APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          SRC_APK=$(ls -t app/build/outputs/apk/release/*.apk | head -n 1)
           OUT_APK="AERM-AMS-v${VERSION_NAME}-code${VERSION_CODE}-b${BUILD_NUM}.apk"
           cp "$SRC_APK" "$OUT_APK"
           SHA256=$(sha256sum "$OUT_APK" | awk '{print $1}')
