@@ -31,7 +31,7 @@ const DEFAULT_DATABASE_ID = 'ai-studio-android-aerm-e0851636-18b4-4d67-b75a-f616
 
 const rawDbId = cleanToken(import.meta.env.VITE_FIRESTORE_DATABASE_ID as string | undefined);
 export const FIRESTORE_DATABASE_ID =
-  !rawDbId || rawDbId === '(default)' || rawDbId === 'default' || !/^[a-z0-9-]+$/i.test(rawDbId)
+  !rawDbId || !rawDbId.startsWith('ai-studio-') || !/^[a-z0-9-]+$/i.test(rawDbId)
     ? DEFAULT_DATABASE_ID
     : rawDbId;
 

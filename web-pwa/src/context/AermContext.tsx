@@ -262,42 +262,42 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const firestore = db;
     const unsubs: Array<() => void> = [];
     const uid = user.uid;
-    const myTeams = memberTeamIds(myMembership);
+    const myTeams = memberTeamIds(myMembership).filter((t) => t && t !== 'executive');
 
     // Workspace meta
     unsubs.push(
       onSnapshot(
-        doc(db, 'workspaces', WORKSPACE_ID),
+        doc(firestore, 'workspaces', WORKSPACE_ID),
         (snap) => {
           setWorkspaceMeta(snap.exists() ? ({ id: snap.id, ...snap.data() } as WorkspaceMeta) : null);
         },
-        () => {}
+        (err) => console.error('[AERM] workspaceMeta listener error:', err)
       )
     );
 
     // Memberships directory
     unsubs.push(
       onSnapshot(
-        collection(db, 'workspaces', WORKSPACE_ID, 'memberships'),
+        collection(firestore, 'workspaces', WORKSPACE_ID, 'memberships'),
         (snap) => {
           const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceMembership));
-          list.sort((a, b) => a.displayName.localeCompare(b.displayName));
+          list.sort((a, b) => (a.displayName || '').localeCompare(b.displayName || ''));
           setMemberships(list);
         },
-        () => {}
+        (err) => console.error('[AERM] memberships listener error:', err)
       )
     );
 
     // Notifications (strictly single-field recipientUid == uid — zero composite index!)
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'workspaces', WORKSPACE_ID, 'notifications'), where('recipientUid', '==', uid)),
+        query(collection(firestore, 'workspaces', WORKSPACE_ID, 'notifications'), where('recipientUid', '==', uid)),
         (snap) => {
           const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceNotification));
           list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
           setNotifications(list);
         },
-        () => {}
+        (err) => console.error('[AERM] notifications listener error:', err)
       )
     );
 
@@ -305,13 +305,13 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (isAdminOrOwner) {
       unsubs.push(
         onSnapshot(
-          collection(db, 'workspaces', WORKSPACE_ID, 'tasks'),
+          collection(firestore, 'workspaces', WORKSPACE_ID, 'tasks'),
           (snap) => {
             const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceTask));
             list.sort((a, b) => (a.deadlineEpochMs || 0) - (b.deadlineEpochMs || 0));
             setTasks(list);
           },
-          () => {}
+          (err) => console.error('[AERM] tasks listener error:', err)
         )
       );
     } else if (myTeams.length > 0) {
@@ -329,17 +329,19 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
               byTeam.set(tid, snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceTask)));
               flushTasks();
             },
-            () => {}
+            (err) => console.error('[AERM] team tasks listener error:', tid, err)
           )
         );
       });
+    } else {
+      setTasks([]);
     }
 
-    // Meetings (Admin/Owner sees all; others merge all_teams + myTeams + allowedViewerUids)
+    // Meetings (Admin/Owner sees all; others merge all_teams + each of myTeams + allowedViewerUids)
     if (isAdminOrOwner) {
       unsubs.push(
         onSnapshot(
-          collection(db, 'workspaces', WORKSPACE_ID, 'meetings'),
+          collection(firestore, 'workspaces', WORKSPACE_ID, 'meetings'),
           (snap) => {
             const list = snap.docs
               .map((d) => ({ id: d.id, ...d.data() } as WorkspaceMeeting))
@@ -347,7 +349,7 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
             list.sort((a, b) => (b.scheduledAtEpochMs || 0) - (a.scheduledAtEpochMs || 0));
             setMeetings(list);
           },
-          () => {}
+          (err) => console.error('[AERM] meetings listener error:', err)
         )
       );
     } else {
@@ -360,22 +362,34 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'workspaces', WORKSPACE_ID, 'meetings'), where('targetTeamId', '==', 'all')),
+          query(collection(firestore, 'workspaces', WORKSPACE_ID, 'meetings'), where('targetTeamId', '==', 'all')),
           (snap) => {
             buckets.set('all', snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceMeeting)));
             flushMeetings();
           },
-          () => {}
+          (err) => console.error('[AERM] all meetings listener error:', err)
         )
       );
+      myTeams.forEach((tid) => {
+        unsubs.push(
+          onSnapshot(
+            query(collection(firestore, 'workspaces', WORKSPACE_ID, 'meetings'), where('targetTeamId', '==', tid)),
+            (snap) => {
+              buckets.set(`team_${tid}`, snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceMeeting)));
+              flushMeetings();
+            },
+            (err) => console.error('[AERM] team meetings listener error:', tid, err)
+          )
+        );
+      });
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'workspaces', WORKSPACE_ID, 'meetings'), where('allowedViewerUids', 'array-contains', uid)),
+          query(collection(firestore, 'workspaces', WORKSPACE_ID, 'meetings'), where('allowedViewerUids', 'array-contains', uid)),
           (snap) => {
             buckets.set('viewer', snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceMeeting)));
             flushMeetings();
           },
-          () => {}
+          (err) => console.error('[AERM] viewer meetings listener error:', err)
         )
       );
     }
@@ -384,29 +398,44 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (isAdminOrOwner) {
       unsubs.push(
         onSnapshot(
-          collection(db, 'workspaces', WORKSPACE_ID, 'meetingRequests'),
+          collection(firestore, 'workspaces', WORKSPACE_ID, 'meetingRequests'),
           (snap) => {
             const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as MeetingRequest));
             list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
             setMeetingRequests(list);
           },
-          () => {}
+          (err) => console.error('[AERM] meetingRequests listener error:', err)
         )
       );
     } else if (myMembership?.role === 'team_head' || myMembership?.role === 'leader') {
-      const qRef =
-        myMembership.role === 'team_head'
-          ? query(collection(db, 'workspaces', WORKSPACE_ID, 'meetingRequests'), where('teamId', '==', myMembership.teamId))
-          : query(collection(db, 'workspaces', WORKSPACE_ID, 'meetingRequests'), where('requestedByUid', '==', uid));
+      const reqBuckets = new Map<string, MeetingRequest[]>();
+      const flushReqs = () => {
+        const merged = Array.from(new Map(Array.from(reqBuckets.values()).flat().map((r) => [r.id, r])).values());
+        merged.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+        setMeetingRequests(merged);
+      };
+      if (myMembership.role === 'team_head' && myTeams.length > 0) {
+        myTeams.forEach((tid) => {
+          unsubs.push(
+            onSnapshot(
+              query(collection(firestore, 'workspaces', WORKSPACE_ID, 'meetingRequests'), where('teamId', '==', tid)),
+              (snap) => {
+                reqBuckets.set(`team_${tid}`, snap.docs.map((d) => ({ id: d.id, ...d.data() } as MeetingRequest)));
+                flushReqs();
+              },
+              (err) => console.error('[AERM] team meetingRequests listener error:', tid, err)
+            )
+          );
+        });
+      }
       unsubs.push(
         onSnapshot(
-          qRef,
+          query(collection(firestore, 'workspaces', WORKSPACE_ID, 'meetingRequests'), where('requestedByUid', '==', uid)),
           (snap) => {
-            const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as MeetingRequest));
-            list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
-            setMeetingRequests(list);
+            reqBuckets.set('mine', snap.docs.map((d) => ({ id: d.id, ...d.data() } as MeetingRequest)));
+            flushReqs();
           },
-          () => {}
+          (err) => console.error('[AERM] own meetingRequests listener error:', err)
         )
       );
     }
@@ -415,13 +444,13 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (isAdminOrOwner || isCore) {
       unsubs.push(
         onSnapshot(
-          collection(db, 'workspaces', WORKSPACE_ID, 'announcements'),
+          collection(firestore, 'workspaces', WORKSPACE_ID, 'announcements'),
           (snap) => {
             const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceAnnouncement));
             list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
             setAnnouncements(list);
           },
-          () => {}
+          (err) => console.error('[AERM] announcements listener error:', err)
         )
       );
     } else {
@@ -434,23 +463,23 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
       // Individual priority notices targeted to me (works for Leaders too!)
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'workspaces', WORKSPACE_ID, 'announcements'), where('targetMemberUids', 'array-contains', uid)),
+          query(collection(firestore, 'workspaces', WORKSPACE_ID, 'announcements'), where('targetMemberUids', 'array-contains', uid)),
           (snap) => {
             buckets.set('indiv', snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceAnnouncement)));
             flushAnns();
           },
-          () => {}
+          (err) => console.error('[AERM] individual announcements listener error:', err)
         )
       );
       if (myMembership?.role !== 'leader') {
         unsubs.push(
           onSnapshot(
-            query(collection(db, 'workspaces', WORKSPACE_ID, 'announcements'), where('targetTeamId', '==', 'all')),
+            query(collection(firestore, 'workspaces', WORKSPACE_ID, 'announcements'), where('targetTeamId', '==', 'all')),
             (snap) => {
               buckets.set('all', snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceAnnouncement)));
               flushAnns();
             },
-            () => {}
+            (err) => console.error('[AERM] all announcements listener error:', err)
           )
         );
         myTeams.forEach((tid) => {
@@ -461,7 +490,7 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 buckets.set(`team_${tid}`, snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceAnnouncement)));
                 flushAnns();
               },
-              () => {}
+              (err) => console.error('[AERM] team announcements listener error:', tid, err)
             )
           );
         });
@@ -471,13 +500,13 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // Feed Posts
     unsubs.push(
       onSnapshot(
-        collection(db, 'workspaces', WORKSPACE_ID, 'feedPosts'),
+        collection(firestore, 'workspaces', WORKSPACE_ID, 'feedPosts'),
         (snap) => {
           const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as FeedPost));
           list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
           setFeedPosts(list);
         },
-        () => {}
+        (err) => console.error('[AERM] feedPosts listener error:', err)
       )
     );
 
@@ -485,31 +514,49 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (isAdminOrOwner || isCore) {
       unsubs.push(
         onSnapshot(
-          collection(db, 'workspaces', WORKSPACE_ID, 'attendance'),
+          collection(firestore, 'workspaces', WORKSPACE_ID, 'attendance'),
           (snap) => {
             setAttendance(snap.docs.map((d) => ({ id: d.id, ...d.data() } as AttendanceRecord)));
           },
-          () => {}
+          (err) => console.error('[AERM] attendance listener error:', err)
         )
       );
-    } else if (myMembership?.role === 'team_head' || myMembership?.role === 'leader') {
+    } else if ((myMembership?.role === 'team_head' || myMembership?.role === 'leader') && myTeams.length > 0) {
+      const attBuckets = new Map<string, AttendanceRecord[]>();
+      const flushAttendance = () => {
+        const merged = Array.from(new Map(Array.from(attBuckets.values()).flat().map((r) => [r.id, r])).values());
+        setAttendance(merged);
+      };
+      myTeams.forEach((tid) => {
+        unsubs.push(
+          onSnapshot(
+            query(collection(firestore, 'workspaces', WORKSPACE_ID, 'attendance'), where('teamId', '==', tid)),
+            (snap) => {
+              attBuckets.set(`team_${tid}`, snap.docs.map((d) => ({ id: d.id, ...d.data() } as AttendanceRecord)));
+              flushAttendance();
+            },
+            (err) => console.error('[AERM] team attendance listener error:', tid, err)
+          )
+        );
+      });
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'workspaces', WORKSPACE_ID, 'attendance'), where('teamId', '==', myMembership.teamId)),
+          query(collection(firestore, 'workspaces', WORKSPACE_ID, 'attendance'), where('uid', '==', uid)),
           (snap) => {
-            setAttendance(snap.docs.map((d) => ({ id: d.id, ...d.data() } as AttendanceRecord)));
+            attBuckets.set('mine', snap.docs.map((d) => ({ id: d.id, ...d.data() } as AttendanceRecord)));
+            flushAttendance();
           },
-          () => {}
+          (err) => console.error('[AERM] own attendance listener error:', err)
         )
       );
     } else {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'workspaces', WORKSPACE_ID, 'attendance'), where('uid', '==', uid)),
+          query(collection(firestore, 'workspaces', WORKSPACE_ID, 'attendance'), where('uid', '==', uid)),
           (snap) => {
             setAttendance(snap.docs.map((d) => ({ id: d.id, ...d.data() } as AttendanceRecord)));
           },
-          () => {}
+          (err) => console.error('[AERM] attendance listener error:', err)
         )
       );
     }
@@ -518,13 +565,13 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (isAdminOrOwner) {
       unsubs.push(
         onSnapshot(
-          collection(db, 'workspaces', WORKSPACE_ID, 'leaveRequests'),
+          collection(firestore, 'workspaces', WORKSPACE_ID, 'leaveRequests'),
           (snap) => {
             const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as LeaveRequest));
             list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
             setLeaveRequests(list);
           },
-          () => {}
+          (err) => console.error('[AERM] leaveRequests listener error:', err)
         )
       );
     } else {
@@ -536,22 +583,22 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'workspaces', WORKSPACE_ID, 'leaveRequests'), where('uid', '==', uid)),
+          query(collection(firestore, 'workspaces', WORKSPACE_ID, 'leaveRequests'), where('uid', '==', uid)),
           (snap) => {
             buckets.set('mine', snap.docs.map((d) => ({ id: d.id, ...d.data() } as LeaveRequest)));
             flushLeaves();
           },
-          () => {}
+          (err) => console.error('[AERM] own leaveRequests listener error:', err)
         )
       );
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'workspaces', WORKSPACE_ID, 'leaveRequests'), where('status', '==', 'approved')),
+          query(collection(firestore, 'workspaces', WORKSPACE_ID, 'leaveRequests'), where('status', '==', 'approved')),
           (snap) => {
             buckets.set('approved', snap.docs.map((d) => ({ id: d.id, ...d.data() } as LeaveRequest)));
             flushLeaves();
           },
-          () => {}
+          (err) => console.error('[AERM] approved leaveRequests listener error:', err)
         )
       );
     }
@@ -560,28 +607,28 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (isAdminOrOwner || isCore) {
       unsubs.push(
         onSnapshot(
-          collection(db, 'workspaces', WORKSPACE_ID, 'memberSlots'),
+          collection(firestore, 'workspaces', WORKSPACE_ID, 'memberSlots'),
           (snap) => {
             setMemberSlots(snap.docs.map((d) => ({ id: d.id, ...d.data() } as MemberSlot)));
           },
-          () => {}
+          (err) => console.error('[AERM] memberSlots listener error:', err)
         )
       );
     }
     if (isAdminOrOwner) {
       unsubs.push(
         onSnapshot(
-          collection(db, 'workspaces', WORKSPACE_ID, 'memberRequests'),
+          collection(firestore, 'workspaces', WORKSPACE_ID, 'memberRequests'),
           (snap) => {
             setMemberRequests(snap.docs.map((d) => ({ id: d.id, ...d.data() } as MemberJoinRequest)));
           },
-          () => {}
+          (err) => console.error('[AERM] memberRequests listener error:', err)
         )
       );
     }
 
     return () => unsubs.forEach((u) => u());
-  }, [user, canAccessWorkspace, isAdminOrOwner, isCore, myMembership]);
+  }, [user, canAccessWorkspace, isAdminOrOwner, isCore, myMembership, syncEpoch]);
 
   const teams = useMemo<TeamDescriptor[]>(() => {
     if (!workspaceMeta) return [];

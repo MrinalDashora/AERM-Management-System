@@ -3,14 +3,16 @@ import {
   Bell,
   BellRing,
   CheckCheck,
+  Database,
   LogOut,
   Moon,
+  RefreshCw,
   ShieldCheck,
   Sun,
   UserCircle2,
 } from 'lucide-react';
 import { useAerm } from '../context/AermContext';
-import { signOutClean } from '../lib/firebase';
+import { FIRESTORE_DATABASE_ID, firebaseProjectId, signOutClean } from '../lib/firebase';
 import {
   loadPrivatePii,
   markAllNotificationsRead,
@@ -128,7 +130,18 @@ interface ProfileTabProps {
 }
 
 export const ProfileTab: React.FC<ProfileTabProps> = ({ darkMode, onToggleDarkMode }) => {
-  const { user, myMembership, showToast } = useAerm();
+  const {
+    user,
+    myMembership,
+    isAdminOrOwner,
+    memberships,
+    tasks,
+    meetings,
+    announcements,
+    feedPosts,
+    retrySync,
+    showToast,
+  } = useAerm();
 
   const [displayName, setDisplayName] = useState(myMembership?.displayName || '');
   const [savingName, setSavingName] = useState(false);
@@ -226,6 +239,55 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ darkMode, onToggleDarkMo
           {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           {darkMode ? 'Light Theme' : 'Dark Theme'}
         </button>
+      </div>
+
+      {/* Live Android <-> Web Sync Card */}
+      <div className="aerm-card p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Database className="w-4 h-4 text-[var(--primary)]" />
+            <h3 className="text-sm font-bold">Live Sync Status (Android ↔ Web)</h3>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              retrySync();
+              showToast('Refreshing live workspace data from Firestore...');
+            }}
+            className="aerm-btn-secondary !min-h-[36px] text-xs"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Refresh Live Sync
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+          {[
+            { label: 'Members', count: memberships.length },
+            { label: 'Tasks', count: tasks.length },
+            { label: 'Meetings', count: meetings.length },
+            { label: 'Notices', count: announcements.length },
+            { label: 'Feed', count: feedPosts.length },
+          ].map((stat) => (
+            <div key={stat.label} className="rounded-xl bg-[var(--bg-subtle)] px-2.5 py-2">
+              <div className="text-base font-bold text-[var(--ink)]">{stat.count}</div>
+              <div className="text-[10px] font-semibold text-[var(--ink-secondary)]">{stat.label}</div>
+            </div>
+          ))}
+        </div>
+
+        <div className="text-[11px] text-[var(--ink-secondary)] space-y-1">
+          <div className="font-mono-aerm break-all">
+            Project: {firebaseProjectId} • DB: {FIRESTORE_DATABASE_ID}
+          </div>
+          {!isAdminOrOwner && (
+            <p>
+              Showing data for your signed-in account ({user?.email}) and assigned team (
+              {myMembership?.teamName || 'Workspace'}). To view all organization data, sign in with
+              the same Admin/Owner Google account used on the Android app.
+            </p>
+          )}
+        </div>
       </div>
 
       {/* Display Name */}
