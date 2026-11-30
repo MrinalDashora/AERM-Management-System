@@ -197,7 +197,7 @@ export async function claimMemberSlot(params: {
   const finalDisplayName =
     params.displayName.trim().slice(0, 100) || cleanEmail.split('@')[0] || 'Member';
   const teamRoles: Record<string, string> =
-    slot.role !== 'owner' && slot.role !== 'admin' && slot.role !== 'core' && slot.teamId !== 'executive'
+    slot.role !== 'admin' && slot.role !== 'core' && slot.teamId !== 'executive'
       ? { [slot.teamId]: slot.role }
       : {};
   const allowedViewerUids = Array.from(new Set([uid, ...(slot.workspaceAdminUids || [])])).slice(0, 200);
