@@ -1,0 +1,19 @@
+{
+  "name": "AERM Workspace",
+  "short_name": "AERM",
+  "description": "AERM Team Operations, Tasks, Meetings, Priority Notices & Admin Console",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0A0F1A",
+  "theme_color": "#2563EB",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

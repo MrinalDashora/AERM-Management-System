@@ -3091,6 +3091,101 @@ test("Account Status RBAC (Active/Inactive/Suspended), self lastSeenAt tracking,
   );
 });
 
+test("Push tokens are strictly self-owned, pushApiBaseUrl is Admin/Owner-only, and members can notify Owner", async () => {
+  await seedOrganization();
+  const ts = pastTs();
+  const memberDb = testEnv.authenticatedContext(INV_MEMBER_UID).firestore();
+  const otherDb = testEnv.authenticatedContext(MEDIA_MEMBER_UID).firestore();
+  const oDb = ownerDb();
+
+  // Member CAN register & update their own push token
+  const tokenDoc = memberDb.collection("users").doc(INV_MEMBER_UID).collection("pushTokens").doc("tok_android_1");
+  await assertSucceeds(
+    tokenDoc.set({
+      uid: INV_MEMBER_UID,
+      token: "fcm_valid_registration_token_1234567890",
+      platform: "android",
+      deviceLabel: "Pixel 8",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(tokenDoc.get());
+  await assertSucceeds(
+    tokenDoc.update({
+      token: "fcm_rotated_registration_token_9876543210",
+      updatedAt: pastTs(),
+    })
+  );
+
+  // Other user CANNOT read, list, create, update, or delete another user's push token
+  await assertFails(
+    otherDb.collection("users").doc(INV_MEMBER_UID).collection("pushTokens").doc("tok_android_1").get()
+  );
+  await assertFails(
+    otherDb.collection("users").doc(INV_MEMBER_UID).collection("pushTokens").get()
+  );
+  await assertFails(
+    otherDb.collection("users").doc(INV_MEMBER_UID).collection("pushTokens").doc("tok_spoof").set({
+      uid: INV_MEMBER_UID,
+      token: "fcm_spoofed_token_1234567890",
+      platform: "web_ios",
+      deviceLabel: "iPhone",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertFails(
+    otherDb.collection("users").doc(INV_MEMBER_UID).collection("pushTokens").doc("tok_android_1").delete()
+  );
+
+  // Invalid platform or short token rejected
+  await assertFails(
+    memberDb.collection("users").doc(INV_MEMBER_UID).collection("pushTokens").doc("tok_bad").set({
+      uid: INV_MEMBER_UID,
+      token: "short",
+      platform: "android",
+      deviceLabel: "Bad",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Owner CAN update pushApiBaseUrl on systemConfig/global; regular member CANNOT
+  await assertSucceeds(
+    oDb.collection("systemConfig").doc("global").update({
+      pushApiBaseUrl: "https://aerm-app.vercel.app",
+      updatedAt: pastTs(),
+    })
+  );
+  await assertFails(
+    memberDb.collection("systemConfig").doc("global").update({
+      pushApiBaseUrl: "https://evil.example.com",
+      updatedAt: pastTs(),
+    })
+  );
+
+  // Regular workspace member CAN notify Owner on valid workspace events (e.g. task / meeting / notice)
+  await assertSucceeds(
+    memberDb.collection("workspaces").doc("aerm_main").collection("notifications").doc("notif_owner_copy_1").set({
+      workspaceId: "aerm_main",
+      recipientUid: OWNER_UID,
+      senderUid: INV_MEMBER_UID,
+      teamId: "investigation",
+      type: "task",
+      title: "Task Accepted: Audit",
+      body: "Member accepted Audit task.",
+      referenceId: "task_123",
+      isRead: false,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Member CAN delete own token on sign-out
+  await assertSucceeds(tokenDoc.delete());
+});
+
 
 
 

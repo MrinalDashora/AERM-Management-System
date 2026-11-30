@@ -320,7 +320,7 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     function isValidSystemConfig(data) {
       return data.keys().hasAll(['ownerUid', 'ownerEmail', 'maintenanceMode', 'maintenanceMessage', 'techMemberUids', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerUid', 'ownerEmail', 'maintenanceMode', 'maintenanceMessage', 'techMemberUids', 'otaManifestUrl', 'latestVersionName', 'latestVersionCode', 'minSupportedVersionCode', 'mandatoryUpdate', 'releaseNotes', 'apkDownloadUrl', 'apkSha256', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'ownerEmail', 'maintenanceMode', 'maintenanceMessage', 'techMemberUids', 'otaManifestUrl', 'latestVersionName', 'latestVersionCode', 'minSupportedVersionCode', 'mandatoryUpdate', 'releaseNotes', 'apkDownloadUrl', 'apkSha256', 'pushApiBaseUrl', 'createdAt', 'updatedAt']) &&
         isStringBounded(data.ownerUid, 1, 128) &&
         isStringBounded(data.ownerEmail, 3, 120) &&
         data.maintenanceMode is bool &&
@@ -334,8 +334,20 @@ service cloud.firestore {
         (!('releaseNotes' in data) || isStringBounded(data.releaseNotes, 0, 2000)) &&
         (!('apkDownloadUrl' in data) || isStringBounded(data.apkDownloadUrl, 0, 500)) &&
         (!('apkSha256' in data) || isStringBounded(data.apkSha256, 0, 128)) &&
+        (!('pushApiBaseUrl' in data) || isStringBounded(data.pushApiBaseUrl, 0, 500)) &&
         isValidTimestamp(data.createdAt) &&
         isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidPushToken(data, userId) {
+      return data.keys().hasAll(['uid', 'token', 'platform', 'deviceLabel', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'token', 'platform', 'deviceLabel', 'createdAt', 'updatedAt']) &&
+        data.uid == userId &&
+        data.token is string && data.token.size() >= 16 && data.token.size() <= 512 &&
+        data.platform in ['android', 'web_ios', 'web'] &&
+        data.deviceLabel is string && data.deviceLabel.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
     }
 
     function isValidUserAccount(data, userId) {
@@ -748,7 +760,7 @@ service cloud.firestore {
               (isTechTeamPersonnel() &&
                 incoming().diff(existing()).affectedKeys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'updatedAt'])) ||
               (isWorkspaceAdminOrOwner('aerm_main') &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['otaManifestUrl', 'latestVersionName', 'latestVersionCode', 'minSupportedVersionCode', 'mandatoryUpdate', 'releaseNotes', 'apkDownloadUrl', 'apkSha256', 'updatedAt']))
+                incoming().diff(existing()).affectedKeys().hasOnly(['otaManifestUrl', 'latestVersionName', 'latestVersionCode', 'minSupportedVersionCode', 'mandatoryUpdate', 'releaseNotes', 'apkDownloadUrl', 'apkSha256', 'pushApiBaseUrl', 'updatedAt']))
             ))
         );
 
@@ -786,6 +798,30 @@ service cloud.firestore {
         );
 
       allow delete: if isGlobalOwner() && isValidId(userId);
+
+      // Private per-device FCM / Web Push tokens (strictly user-owned; read server-side by Vercel Push API via Admin SDK)
+      match /pushTokens/{tokenId} {
+        allow get, list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(tokenId) &&
+          request.auth.uid == userId &&
+          isValidPushToken(incoming(), userId);
+
+        allow update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(tokenId) &&
+          request.auth.uid == userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().uid == existing().uid &&
+          isValidPushToken(incoming(), userId);
+
+        allow delete: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(tokenId) &&
+          (request.auth.uid == userId || isGlobalOwner());
+      }
     }
 
     // -------------------------------------------------------------------------
@@ -1234,7 +1270,7 @@ service cloud.firestore {
             (isWorkspaceMember(workspaceId) && incoming().type == 'meeting' && memberRole(workspaceId) in ['team_head', 'leader']) ||
             (isWorkspaceMember(workspaceId) && incoming().type == 'task' && inMemberTeam(workspaceId, incoming().teamId)) ||
             (isWorkspaceMember(workspaceId) &&
-              incoming().type == 'leave_request' &&
+              incoming().type in ['task', 'meeting', 'meeting_request', 'announcement', 'notice', 'member_request', 'leave_request'] &&
               isUidWorkspaceAdminOrOwner(workspaceId, incoming().recipientUid)) ||
             incoming().recipientUid == request.auth.uid
           );

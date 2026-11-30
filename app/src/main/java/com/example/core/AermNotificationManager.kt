@@ -37,12 +37,18 @@ object AermNotificationManager {
     private const val TAG_TASK_REMINDER = "aerm_task_deadline_reminder"
     private const val TAG_MEETING_REMINDER = "aerm_meeting_reminder"
     private const val UNIQUE_BG_SYNC = "aerm_bg_notif_sync"
-    private const val UNIQUE_BG_FAST_PULSE = "aerm_bg_notif_fast_pulse"
     private const val UNIQUE_BG_IMMEDIATE = "aerm_bg_notif_immediate"
 
     private const val HOURS_24_MS = 24L * 60L * 60L * 1000L
     private const val HOURS_12_MS = 12L * 60L * 60L * 1000L
     private const val MINS_30_MS = 30L * 60L * 1000L
+
+    fun channelForNotificationType(type: String): String = when (type.trim().lowercase()) {
+        "notice" -> CHANNEL_PRIORITY_NOTICES
+        "meeting", "meeting_request" -> CHANNEL_MEETING_REMINDERS
+        "task_deadline" -> CHANNEL_TASK_DEADLINES
+        else -> CHANNEL_ALERTS
+    }
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -59,7 +65,7 @@ object AermNotificationManager {
                 "Workspace Alerts & Assignments",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Instant alerts for tasks, announcements, approvals, and meetings."
+                description = "Instant push alerts for tasks, announcements, approvals, and meetings."
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0L, 220L, 120L, 220L)
                 setSound(soundUri, audioAttrs)
@@ -81,7 +87,7 @@ object AermNotificationManager {
                 "Task Deadline Reminders",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "24-hour and 12-hour deadline reminders for your assigned tasks."
+                description = "24-hour and 12-hour deadline reminders for active tasks."
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0L, 250L, 140L, 250L)
                 setSound(soundUri, audioAttrs)
@@ -160,22 +166,32 @@ object AermNotificationManager {
         }
     }
 
+    /**
+     * Schedules 24h and 12h task deadline reminders.
+     * When [includeAllTasksForOwner] is true, the Organization Owner receives deadline reminders
+     * for EVERY active task across all departments — not just tasks explicitly assigned to them.
+     */
     fun syncTaskDeadlineReminders(
         context: Context,
         tasks: List<WorkspaceTask>,
-        currentUid: String
+        currentUid: String,
+        includeAllTasksForOwner: Boolean = false
     ) {
         if (currentUid.isBlank()) return
         val wm = WorkManager.getInstance(context)
         val now = System.currentTimeMillis()
-        val activeAssignedIds = mutableSetOf<String>()
 
         tasks.forEach { task ->
-            val isActiveAssigned = task.statusEnum() != TaskStatus.COMPLETED &&
+            val shouldRemind = task.statusEnum() != TaskStatus.COMPLETED &&
                 task.deadlineEpochMs > now &&
-                task.isAssignedToUser(currentUid)
-            if (isActiveAssigned) {
-                activeAssignedIds.add(task.id)
+                (includeAllTasksForOwner || task.isAssignedToUser(currentUid))
+            if (shouldRemind) {
+                val assigneesNote = if (includeAllTasksForOwner && task.assigneeNames.isNotEmpty()) {
+                    " • Assigned: ${task.assigneeNames.joinToString(", ")}"
+                } else {
+                    ""
+                }
+                val priorityTag = if (task.isPriority) "[PRIORITY] " else ""
                 val trigger24h = task.deadlineEpochMs - HOURS_24_MS
                 if (trigger24h > now) {
                     scheduleReminderWork(
@@ -185,8 +201,8 @@ object AermNotificationManager {
                         delayMs = trigger24h - now,
                         channelId = CHANNEL_TASK_DEADLINES,
                         notifKey = "task_24h_${task.id}",
-                        title = "24 hours left to submit task",
-                        body = "${if (task.isPriority) "[PRIORITY] " else ""}${task.title} (${task.teamName}) is due in 24 hours."
+                        title = if (includeAllTasksForOwner) "Task due in 24h (${task.teamName})" else "24 hours left to submit task",
+                        body = "$priorityTag${task.title} (${task.teamName}) is due in 24 hours$assigneesNote."
                     )
                 } else {
                     wm.cancelUniqueWork("task_24h_${task.id}")
@@ -201,8 +217,8 @@ object AermNotificationManager {
                         delayMs = trigger12h - now,
                         channelId = CHANNEL_TASK_DEADLINES,
                         notifKey = "task_12h_${task.id}",
-                        title = "12 hours left to submit task",
-                        body = "${if (task.isPriority) "[PRIORITY] " else ""}${task.title} (${task.teamName}) is due in 12 hours."
+                        title = if (includeAllTasksForOwner) "Task due in 12h (${task.teamName})" else "12 hours left to submit task",
+                        body = "$priorityTag${task.title} (${task.teamName}) is due in 12 hours$assigneesNote."
                     )
                 } else {
                     wm.cancelUniqueWork("task_12h_${task.id}")
@@ -217,7 +233,8 @@ object AermNotificationManager {
     fun syncMeetingReminders(
         context: Context,
         meetings: List<WorkspaceMeeting>,
-        currentUid: String
+        currentUid: String,
+        includeAllMeetingsForOwner: Boolean = false
     ) {
         if (currentUid.isBlank()) return
         val wm = WorkManager.getInstance(context)
@@ -226,7 +243,12 @@ object AermNotificationManager {
         meetings.forEach { meeting ->
             val shouldRemind = !meeting.isDeleted &&
                 !meeting.isCompleted() &&
-                meeting.scheduledAtEpochMs > now
+                meeting.scheduledAtEpochMs > now &&
+                (includeAllMeetingsForOwner ||
+                    meeting.targetTeamId == "all" ||
+                    currentUid in meeting.allowedViewerUids ||
+                    currentUid in meeting.invitedMemberUids ||
+                    meeting.organizerUid == currentUid)
             val trigger30m = meeting.scheduledAtEpochMs - MINS_30_MS
             if (shouldRemind && trigger30m > now) {
                 scheduleReminderWork(
@@ -260,26 +282,6 @@ object AermNotificationManager {
             ExistingPeriodicWorkPolicy.KEEP,
             request
         )
-        scheduleFastBackgroundPulse(context, delayMinutes = 2L)
-    }
-
-    /**
-     * Chains a lightweight 2-minute WorkManager pulse alongside the 15-minute periodic watchdog
-     * so closed-app alerts arrive far faster while staying 100% Google Play compliant.
-     */
-    fun scheduleFastBackgroundPulse(context: Context, delayMinutes: Long = 2L) {
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(NetworkType.CONNECTED)
-            .build()
-        val pulse = OneTimeWorkRequestBuilder<BackgroundNotificationSyncWorker>()
-            .setInitialDelay(delayMinutes.coerceAtLeast(1L), TimeUnit.MINUTES)
-            .setConstraints(constraints)
-            .build()
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            UNIQUE_BG_FAST_PULSE,
-            ExistingWorkPolicy.REPLACE,
-            pulse
-        )
     }
 
     fun triggerImmediateBackgroundCheck(context: Context) {
@@ -300,7 +302,6 @@ object AermNotificationManager {
     fun cancelAllBackgroundWork(context: Context) {
         val wm = WorkManager.getInstance(context)
         wm.cancelUniqueWork(UNIQUE_BG_SYNC)
-        wm.cancelUniqueWork(UNIQUE_BG_FAST_PULSE)
         wm.cancelUniqueWork(UNIQUE_BG_IMMEDIATE)
         wm.cancelAllWorkByTag(TAG_TASK_REMINDER)
         wm.cancelAllWorkByTag(TAG_MEETING_REMINDER)

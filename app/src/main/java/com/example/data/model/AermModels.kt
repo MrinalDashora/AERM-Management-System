@@ -135,6 +135,7 @@ data class SystemConfig(
     val releaseNotes: String = "",
     val apkDownloadUrl: String = "",
     val apkSha256: String = "",
+    val pushApiBaseUrl: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )

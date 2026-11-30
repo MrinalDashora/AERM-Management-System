@@ -267,6 +267,9 @@ fun AdminConsoleScreen(
     var otaReleaseNotesInput by rememberSaveable(systemConfig?.releaseNotes) {
         mutableStateOf(systemConfig?.releaseNotes.orEmpty())
     }
+    var pushApiUrlInput by rememberSaveable(systemConfig?.pushApiBaseUrl) {
+        mutableStateOf(systemConfig?.pushApiBaseUrl.orEmpty())
+    }
     var otaSendEmailSwitch by rememberSaveable { mutableStateOf(true) }
     var editingMember by remember { mutableStateOf<WorkspaceMembership?>(null) }
     var inspectedMember by remember { mutableStateOf<WorkspaceMembership?>(null) }
@@ -2141,6 +2144,42 @@ fun AdminConsoleScreen(
                                         color = MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.SemiBold
                                     )
+                                }
+                            }
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                                shape = MaterialTheme.shapes.medium,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Instant Push & iOS Web App URL (Vercel)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Paste your deployed Vercel Web PWA URL (e.g. https://aerm.yourdomain.com) so Android & iPhone send instant closed-app FCM push notifications.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    OutlinedTextField(
+                                        value = pushApiUrlInput,
+                                        onValueChange = { pushApiUrlInput = it },
+                                        label = { Text("Vercel Web App / Push API URL") },
+                                        placeholder = { Text("https://aerm-web.vercel.app") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth().testTag("push_api_url_input")
+                                    )
+                                    OutlinedButton(
+                                        onClick = { viewModel.savePushApiBaseUrl(pushApiUrlInput) },
+                                        modifier = Modifier.fillMaxWidth().height(44.dp).testTag("save_push_api_url_button")
+                                    ) {
+                                        Text("Save Instant Push URL")
+                                    }
                                 }
                             }
                             Text(

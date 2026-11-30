@@ -31,6 +31,7 @@ import com.example.data.model.WorkspaceMembership
 import com.example.data.model.WorkspaceMeta
 import com.example.data.model.WorkspaceNotification
 import com.example.data.model.WorkspaceTask
+import com.example.data.remote.AermPushClient
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
 import com.google.firebase.Firebase
@@ -77,6 +78,53 @@ class AermRepository(
         private val CANONICAL_PII_KEYS = setOf(
             "uid", "workspaceId", "fullName", "email", "phoneNumber", "aadhaarNumber",
             "dateOfBirth", "designation", "teamName", "createdAt", "updatedAt"
+        )
+    }
+
+    @Volatile
+    private var cachedOwnerUid: String = ""
+    @Volatile
+    private var cachedPushApiBaseUrl: String = ""
+    @Volatile
+    private var cachedSysConfigAtMs: Long = 0L
+
+    private suspend fun resolveOwnerAndPushConfig(forceRefresh: Boolean = false): Pair<String, String> {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && cachedSysConfigAtMs > 0L && (now - cachedSysConfigAtMs) < 60_000L) {
+            return cachedOwnerUid to cachedPushApiBaseUrl
+        }
+        return runCatching {
+            val snap = db.collection("systemConfig").document("global").get().await()
+            val ownerUid = snap.getString("ownerUid")?.trim().orEmpty()
+            val pushUrl = snap.getString("pushApiBaseUrl")?.trim().orEmpty()
+            cachedOwnerUid = ownerUid
+            cachedPushApiBaseUrl = pushUrl
+            cachedSysConfigAtMs = now
+            ownerUid to pushUrl
+        }.getOrElse {
+            cachedOwnerUid to cachedPushApiBaseUrl
+        }
+    }
+
+    private suspend fun dispatchInstantPush(
+        recipientUids: List<String>,
+        title: String,
+        body: String,
+        type: String,
+        referenceId: String,
+        notificationId: String = ""
+    ) {
+        val (_, pushUrl) = resolveOwnerAndPushConfig()
+        if (pushUrl.isBlank() || recipientUids.isEmpty()) return
+        AermPushClient.dispatchPush(
+            auth = auth,
+            pushApiBaseUrl = pushUrl,
+            recipientUids = recipientUids,
+            title = title,
+            body = body,
+            type = type,
+            referenceId = referenceId,
+            notificationId = notificationId
         )
     }
 
@@ -434,6 +482,46 @@ class AermRepository(
         }
     }
 
+    suspend fun updatePushApiBaseUrl(pushApiBaseUrl: String): Result<Unit> {
+        val path = "systemConfig/global"
+        return try {
+            val callerUid = requireUserId()
+            val sysSnap = db.document(path).get().await()
+            val ownerUid = sysSnap.getString("ownerUid").orEmpty()
+            val callerMembership = db.collection("workspaces")
+                .document(WorkspaceId.AERM_MAIN.id)
+                .collection("memberships")
+                .document(callerUid)
+                .get().await()
+                .toObject(WorkspaceMembership::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            val callerEmail = currentAuthEmail(callerMembership?.email)
+            val isOwner = isOwnerIdentity(callerUid, ownerUid, callerMembership?.role, callerEmail)
+            if (!isOwner && callerMembership?.isAdminOrOwner() != true) {
+                return Result.failure(
+                    IllegalStateException("Access denied: Only Owner and Admins can configure the Push API / Web App URL.")
+                )
+            }
+            val cleanUrl = pushApiBaseUrl.trim().trimEnd('/').take(500)
+            require(cleanUrl.isEmpty() || cleanUrl.startsWith("https://")) {
+                "Push API URL must start with https://"
+            }
+            db.document(path).update(
+                mapOf(
+                    "pushApiBaseUrl" to cleanUrl,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            cachedPushApiBaseUrl = cleanUrl
+            cachedSysConfigAtMs = System.currentTimeMillis()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path, auth)
+            Result.failure(e)
+        }
+    }
+
     suspend fun broadcastAppUpdateNotifications(
         workspaceId: String,
         recipientUids: List<String>,
@@ -441,7 +529,11 @@ class AermRepository(
         apkDownloadUrl: String
     ): Result<Int> {
         val senderUid = requireUserId()
-        val cleanTargets = recipientUids.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val (ownerUid, _) = resolveOwnerAndPushConfig()
+        val cleanTargets = (recipientUids + listOfNotNull(ownerUid.takeIf { it.isNotBlank() }))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
         if (cleanTargets.isEmpty()) return Result.success(0)
         return try {
             val col = db.collection("workspaces").document(workspaceId).collection("notifications")
@@ -468,6 +560,13 @@ class AermRepository(
                     sent++
                 }
             }
+            dispatchInstantPush(
+                recipientUids = cleanTargets,
+                title = title,
+                body = body,
+                type = "system",
+                referenceId = "ota_$versionLabel"
+            )
             Result.success(sent)
         } catch (e: CancellationException) {
             throw e
@@ -2578,33 +2677,47 @@ class AermRepository(
             } else {
                 "Assigned to: $assigneeLabel • By $safeCreatedBy ($cleanHours hrs). Tap to accept task."
             }
-            val targetNotify = notifyTeamMembers
+            val (ownerUid, _) = resolveOwnerAndPushConfig()
+            val teamMemberUids = notifyTeamMembers
                 .filter { it.canReceiveNotificationsAndEmails() && (it.belongsToTeam(cleanTeamId) || it.uid in cleanAssigneeUids) }
-                .distinctBy { it.uid }
+                .map { it.uid }
+            val ownerMemberUids = notifyTeamMembers
+                .filter { it.role == MemberRole.OWNER.key || it.email.equals(DESIGNATED_OWNER_EMAIL, ignoreCase = true) }
+                .map { it.uid }
+            val targetNotifyUids = (teamMemberUids + ownerMemberUids + listOfNotNull(ownerUid.takeIf { it.isNotBlank() }))
+                .distinct()
                 .take(450)
-            targetNotify.forEach { member ->
-                    val notifId = "task_${taskId}_${member.uid}"
-                    val notifRef = db.collection("workspaces").document(workspaceId)
-                        .collection("notifications").document(notifId)
-                    batch.set(
-                        notifRef,
-                        mapOf(
-                            "workspaceId" to workspaceId,
-                            "recipientUid" to member.uid,
-                            "senderUid" to uid,
-                            "teamId" to cleanTeamId,
-                            "type" to "task",
-                            "title" to notifTitle.take(140),
-                            "body" to notifBody.take(600),
-                            "referenceId" to taskId,
-                            "isRead" to false,
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
+            targetNotifyUids.forEach { recipientUid ->
+                val notifId = "task_${taskId}_${recipientUid}"
+                val notifRef = db.collection("workspaces").document(workspaceId)
+                    .collection("notifications").document(notifId)
+                batch.set(
+                    notifRef,
+                    mapOf(
+                        "workspaceId" to workspaceId,
+                        "recipientUid" to recipientUid,
+                        "senderUid" to uid,
+                        "teamId" to cleanTeamId,
+                        "type" to "task",
+                        "title" to notifTitle.take(140),
+                        "body" to notifBody.take(600),
+                        "referenceId" to taskId,
+                        "isRead" to false,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
                     )
-                }
+                )
+            }
 
             batch.commit().await()
+            dispatchInstantPush(
+                recipientUids = targetNotifyUids,
+                title = notifTitle,
+                body = notifBody,
+                type = "task",
+                referenceId = taskId,
+                notificationId = "task_$taskId"
+            )
             Result.success(taskId)
         } catch (e: CancellationException) {
             throw e
@@ -2646,21 +2759,28 @@ class AermRepository(
                 )
             }.await()
 
-            // Notify task creator when assignee accepts
-            if (task.createdByUid.isNotBlank() && task.createdByUid != uid) {
+            // Notify task creator AND Organization Owner when assignee accepts
+            val (ownerUid, _) = resolveOwnerAndPushConfig()
+            val acceptTargets = listOfNotNull(
+                task.createdByUid.takeIf { it.isNotBlank() && it != uid },
+                ownerUid.takeIf { it.isNotBlank() && it != uid }
+            ).distinct()
+            val accTitle = "Task Accepted: ${task.title}".take(140)
+            val accBody = "$safeName accepted '${task.title}' (${task.teamName}).".take(600)
+            acceptTargets.forEach { targetUid ->
                 runCatching {
-                    val notifId = "task_acc_${task.id}_${uid}".take(128)
+                    val notifId = "task_acc_${task.id}_${uid}_${targetUid.take(8)}".take(128)
                     db.collection("workspaces").document(workspaceId)
                         .collection("notifications").document(notifId)
                         .set(
                             mapOf(
                                 "workspaceId" to workspaceId,
-                                "recipientUid" to task.createdByUid,
+                                "recipientUid" to targetUid,
                                 "senderUid" to uid,
                                 "teamId" to task.teamId.ifBlank { "executive" }.take(60),
                                 "type" to "task",
-                                "title" to "Task Accepted: ${task.title}".take(140),
-                                "body" to "$safeName accepted '${task.title}' (${task.teamName}).".take(600),
+                                "title" to accTitle,
+                                "body" to accBody,
                                 "referenceId" to task.id,
                                 "isRead" to false,
                                 "createdAt" to FieldValue.serverTimestamp(),
@@ -2668,6 +2788,15 @@ class AermRepository(
                             )
                         ).await()
                 }
+            }
+            if (acceptTargets.isNotEmpty()) {
+                dispatchInstantPush(
+                    recipientUids = acceptTargets,
+                    title = accTitle,
+                    body = accBody,
+                    type = "task",
+                    referenceId = task.id
+                )
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -2759,10 +2888,16 @@ class AermRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
+            val (ownerUid, _) = resolveOwnerAndPushConfig()
             val newlyAdded = cleanUids.filter { it !in task.assigneeUids }
+            val assignNotifyTargets = (newlyAdded + listOfNotNull(ownerUid.takeIf { it.isNotBlank() && newlyAdded.isNotEmpty() }))
+                .distinct()
+                .take(50)
             val safeBy = updatedByName.trim().ifBlank { "Team Lead" }.take(100)
-            newlyAdded.take(50).forEach { targetUid ->
-                val notifId = "task_assign_${task.id}_${targetUid}_${System.currentTimeMillis()}"
+            val assignTitle = "Assigned to Task: ${task.title}".take(140)
+            val assignBody = "$safeBy updated assignees on ${task.title} (${task.teamName}).".take(600)
+            assignNotifyTargets.forEach { targetUid ->
+                val notifId = "task_assign_${task.id}_${targetUid}_${System.currentTimeMillis()}".take(128)
                 batch.set(
                     db.collection("workspaces").document(workspaceId).collection("notifications").document(notifId),
                     mapOf(
@@ -2771,8 +2906,8 @@ class AermRepository(
                         "senderUid" to uid,
                         "teamId" to task.teamId,
                         "type" to "task",
-                        "title" to "Assigned to Task: ${task.title}".take(140),
-                        "body" to "$safeBy assigned you to ${task.title} (${task.teamName}).".take(600),
+                        "title" to assignTitle,
+                        "body" to assignBody,
                         "referenceId" to task.id,
                         "isRead" to false,
                         "createdAt" to FieldValue.serverTimestamp(),
@@ -2781,6 +2916,15 @@ class AermRepository(
                 )
             }
             batch.commit().await()
+            if (assignNotifyTargets.isNotEmpty()) {
+                dispatchInstantPush(
+                    recipientUids = assignNotifyTargets,
+                    title = assignTitle,
+                    body = assignBody,
+                    type = "task",
+                    referenceId = task.id
+                )
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -3251,11 +3395,17 @@ class AermRepository(
                     append(" + ${cleanInvitedNames.size} invited")
                 }
             }
+            val (ownerUid, _) = resolveOwnerAndPushConfig()
+            val ownerUidsFromList = recipients
+                .filter { it.role == MemberRole.OWNER.key || it.email.equals(DESIGNATED_OWNER_EMAIL, ignoreCase = true) }
+                .map { it.uid }
             val suspendedUids = recipients.filter { it.isSuspendedAccount() }.map { it.uid }.toSet()
-            val notifRecipients = (targetMembers.map { it.uid } + cleanInvitedUids)
+            val notifRecipients = (targetMembers.map { it.uid } + cleanInvitedUids + ownerUidsFromList + listOfNotNull(ownerUid.takeIf { it.isNotBlank() }))
                 .distinct()
                 .filter { it !in suspendedUids }
                 .take(450)
+            val meetTitle = "Meeting: $safeSubject".take(140)
+            val meetBody = "Scheduled by $safeOrganizer ($audienceLabel) on ${platform.label}.".take(600)
             notifRecipients.forEach { recipientUid ->
                 val member = recipients.firstOrNull { it.uid == recipientUid }
                 val notifId = "meet_${meetingId}_${recipientUid}"
@@ -3275,8 +3425,8 @@ class AermRepository(
                         "senderUid" to uid,
                         "teamId" to notifTeamId,
                         "type" to "meeting",
-                        "title" to "Meeting: $safeSubject".take(140),
-                        "body" to "Scheduled by $safeOrganizer ($audienceLabel) on ${platform.label}.".take(600),
+                        "title" to meetTitle,
+                        "body" to meetBody,
                         "referenceId" to meetingId,
                         "isRead" to false,
                         "createdAt" to FieldValue.serverTimestamp(),
@@ -3286,6 +3436,14 @@ class AermRepository(
             }
 
             batch.commit().await()
+            dispatchInstantPush(
+                recipientUids = notifRecipients,
+                title = meetTitle,
+                body = meetBody,
+                type = "meeting",
+                referenceId = meetingId,
+                notificationId = "meet_$meetingId"
+            )
             Result.success(meetingId)
         } catch (e: CancellationException) {
             throw e
@@ -3721,31 +3879,43 @@ class AermRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
-            approvers
-                .filter { it.uid != uid && (it.isAdminOrOwner() || it.isHeadOfTeam(cleanTeamId)) }
-                .distinctBy { it.uid }
+            val (ownerUid, _) = resolveOwnerAndPushConfig()
+            val approverUids = (approvers
+                .filter { it.canReceiveNotificationsAndEmails() && (it.isAdminOrOwner() || it.isHeadOfTeam(cleanTeamId)) }
+                .map { it.uid } + listOfNotNull(ownerUid.takeIf { it.isNotBlank() }))
+                .distinct()
+                .filter { it != uid || it == ownerUid }
                 .take(50)
-                .forEach { approver ->
-                    val notifId = "mreq_${requestId}_${approver.uid}"
-                    batch.set(
-                        db.collection("workspaces").document(workspaceId).collection("notifications").document(notifId),
-                        mapOf(
-                            "workspaceId" to workspaceId,
-                            "recipientUid" to approver.uid,
-                            "senderUid" to uid,
-                            "teamId" to cleanTeamId,
-                            "type" to "meeting_request",
-                            "title" to "Meeting Request ($cleanTeamName): $safeSubject".take(140),
-                            "body" to "$safeRequester requested a ${platform.label} meeting. Tap to review in Meets.".take(600),
-                            "referenceId" to requestId,
-                            "isRead" to false,
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
+            val mreqTitle = "Meeting Request ($cleanTeamName): $safeSubject".take(140)
+            val mreqBody = "$safeRequester requested a ${platform.label} meeting. Tap to review in Meets.".take(600)
+            approverUids.forEach { approverUid ->
+                val notifId = "mreq_${requestId}_${approverUid}"
+                batch.set(
+                    db.collection("workspaces").document(workspaceId).collection("notifications").document(notifId),
+                    mapOf(
+                        "workspaceId" to workspaceId,
+                        "recipientUid" to approverUid,
+                        "senderUid" to uid,
+                        "teamId" to cleanTeamId,
+                        "type" to "meeting_request",
+                        "title" to mreqTitle,
+                        "body" to mreqBody,
+                        "referenceId" to requestId,
+                        "isRead" to false,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
                     )
-                }
+                )
+            }
 
             batch.commit().await()
+            dispatchInstantPush(
+                recipientUids = approverUids,
+                title = mreqTitle,
+                body = mreqBody,
+                type = "meeting_request",
+                referenceId = requestId
+            )
             Result.success(requestId)
         } catch (e: CancellationException) {
             throw e
@@ -3791,25 +3961,41 @@ class AermRepository(
                 createdMeetingId = schedRes.getOrThrow()
             }
 
-            if (request.requestedByUid.isNotBlank() && request.requestedByUid != reviewerUid) {
-                val notifId = "mreq_dec_${request.id}"
+            val (ownerUid, _) = resolveOwnerAndPushConfig()
+            val mreqDecTargets = listOfNotNull(
+                request.requestedByUid.takeIf { it.isNotBlank() && it != reviewerUid },
+                ownerUid.takeIf { it.isNotBlank() && it != reviewerUid }
+            ).distinct()
+            val mreqDecTitle = (if (approve) "Meeting Request Approved: ${request.subject}" else "Meeting Request Declined: ${request.subject}").take(140)
+            val mreqDecBody = (if (approve) "$cleanReviewer approved & scheduled meeting for ${request.teamName}." else "$cleanReviewer declined meeting request for ${request.teamName}.").take(600)
+            mreqDecTargets.forEach { targetUid ->
+                val notifId = "mreq_dec_${request.id}_${targetUid.take(8)}".take(128)
                 db.collection("workspaces").document(workspaceId)
                     .collection("notifications").document(notifId)
                     .set(
                         mapOf(
                             "workspaceId" to workspaceId,
-                            "recipientUid" to request.requestedByUid,
+                            "recipientUid" to targetUid,
                             "senderUid" to reviewerUid,
                             "teamId" to request.teamId,
                             "type" to "meeting_request",
-                            "title" to (if (approve) "Meeting Request Approved: ${request.subject}" else "Meeting Request Declined: ${request.subject}").take(140),
-                            "body" to (if (approve) "$cleanReviewer approved & scheduled your meeting for ${request.teamName}." else "$cleanReviewer declined your meeting request for ${request.teamName}.").take(600),
+                            "title" to mreqDecTitle,
+                            "body" to mreqDecBody,
                             "referenceId" to (createdMeetingId ?: request.id),
                             "isRead" to false,
                             "createdAt" to FieldValue.serverTimestamp(),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                     ).await()
+            }
+            if (mreqDecTargets.isNotEmpty()) {
+                dispatchInstantPush(
+                    recipientUids = mreqDecTargets,
+                    title = mreqDecTitle,
+                    body = mreqDecBody,
+                    type = "meeting_request",
+                    referenceId = createdMeetingId ?: request.id
+                )
             }
 
             db.document(path).update(
@@ -4049,33 +4235,45 @@ class AermRepository(
                 )
             )
 
-            adminMembers
-                .filter { it.isAdminOrOwner() && it.uid != uid }
-                .distinctBy { it.uid }
+            val (ownerUid, _) = resolveOwnerAndPushConfig()
+            val memberReqAdminUids = (adminMembers
+                .filter { it.isAdminOrOwner() && it.canReceiveNotificationsAndEmails() }
+                .map { it.uid } + listOfNotNull(ownerUid.takeIf { it.isNotBlank() }))
+                .distinct()
+                .filter { it != uid || it == ownerUid }
                 .take(50)
-                .forEach { admin ->
-                    val notifId = "req_${requestId}_${admin.uid}"
-                    val notifRef = db.collection("workspaces").document(workspaceId)
-                        .collection("notifications").document(notifId)
-                    batch.set(
-                        notifRef,
-                        mapOf(
-                            "workspaceId" to workspaceId,
-                            "recipientUid" to admin.uid,
-                            "senderUid" to uid,
-                            "teamId" to cleanTeamId,
-                            "type" to "member_request",
-                            "title" to "Member Request ($cleanTeamName): $displayId".take(140),
-                            "body" to "$safeRequester requested ${safeRole.label} access for $cleanEmail ($cleanDesig). Tap to review in Admin.".take(600),
-                            "referenceId" to requestId,
-                            "isRead" to false,
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
+            val memReqTitle = "Member Request ($cleanTeamName): $displayId".take(140)
+            val memReqBody = "$safeRequester requested ${safeRole.label} access for $cleanEmail ($cleanDesig). Tap to review in Admin.".take(600)
+            memberReqAdminUids.forEach { adminUid ->
+                val notifId = "req_${requestId}_${adminUid}"
+                val notifRef = db.collection("workspaces").document(workspaceId)
+                    .collection("notifications").document(notifId)
+                batch.set(
+                    notifRef,
+                    mapOf(
+                        "workspaceId" to workspaceId,
+                        "recipientUid" to adminUid,
+                        "senderUid" to uid,
+                        "teamId" to cleanTeamId,
+                        "type" to "member_request",
+                        "title" to memReqTitle,
+                        "body" to memReqBody,
+                        "referenceId" to requestId,
+                        "isRead" to false,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
                     )
-                }
+                )
+            }
 
             batch.commit().await()
+            dispatchInstantPush(
+                recipientUids = memberReqAdminUids,
+                title = memReqTitle,
+                body = memReqBody,
+                type = "member_request",
+                referenceId = requestId
+            )
             Result.success(requestId)
         } catch (e: CancellationException) {
             throw e
@@ -4123,18 +4321,25 @@ class AermRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
-            if (request.requestedByUid.isNotBlank() && request.requestedByUid != reviewerUid) {
-                val notifId = "memreq_dec_${request.id}".take(128)
+            val (ownerUid, _) = resolveOwnerAndPushConfig()
+            val memDecTargets = listOfNotNull(
+                request.requestedByUid.takeIf { it.isNotBlank() && it != reviewerUid },
+                ownerUid.takeIf { it.isNotBlank() && it != reviewerUid }
+            ).distinct()
+            val memDecTitle = (if (approve) "Member Request Approved: ${request.memberIdDisplay}" else "Member Request Declined: ${request.memberIdDisplay}").take(140)
+            val memDecBody = (if (approve) "$cleanReviewer approved member invite ${request.memberIdDisplay} for ${request.teamName}." else "$cleanReviewer declined member request ${request.memberIdDisplay} for ${request.teamName}.").take(600)
+            memDecTargets.forEach { targetUid ->
+                val notifId = "memreq_dec_${request.id}_${targetUid.take(8)}".take(128)
                 batch.set(
                     db.collection("workspaces").document(workspaceId).collection("notifications").document(notifId),
                     mapOf(
                         "workspaceId" to workspaceId,
-                        "recipientUid" to request.requestedByUid,
+                        "recipientUid" to targetUid,
                         "senderUid" to reviewerUid,
                         "teamId" to request.teamId.ifBlank { "executive" }.take(60),
                         "type" to "member_request",
-                        "title" to (if (approve) "Member Request Approved: ${request.memberIdDisplay}" else "Member Request Declined: ${request.memberIdDisplay}").take(140),
-                        "body" to (if (approve) "$cleanReviewer approved member invite ${request.memberIdDisplay} for ${request.teamName}." else "$cleanReviewer declined member request ${request.memberIdDisplay} for ${request.teamName}.").take(600),
+                        "title" to memDecTitle,
+                        "body" to memDecBody,
                         "referenceId" to request.id,
                         "isRead" to false,
                         "createdAt" to FieldValue.serverTimestamp(),
@@ -4143,6 +4348,15 @@ class AermRepository(
                 )
             }
             batch.commit().await()
+            if (memDecTargets.isNotEmpty()) {
+                dispatchInstantPush(
+                    recipientUids = memDecTargets,
+                    title = memDecTitle,
+                    body = memDecBody,
+                    type = "member_request",
+                    referenceId = request.id
+                )
+            }
             Result.success(createdSlot)
         } catch (e: CancellationException) {
             throw e
@@ -4365,9 +4579,13 @@ class AermRepository(
                 if (cleanReason.isNotBlank()) append(" Reason: $cleanReason")
             }.take(600)
 
-            // Notify all Admins & Owner (excluding self only if other admins exist; if only self, still notify)
-            val targets = adminUids.filter { it != applicantUid }.ifEmpty { adminUids }
-            targets.take(25).forEach { recipientUid ->
+            // Notify all Admins & Owner (always include Owner)
+            val targets = (adminUids.filter { it != applicantUid } + listOfNotNull(globalOwnerUid.takeIf { it.isNotBlank() }))
+                .distinct()
+                .ifEmpty { adminUids }
+                .take(25)
+            val leaveTitle = "Leave Request: $cleanName".take(140)
+            targets.forEach { recipientUid ->
                 val notifId = "notif_${UUID.randomUUID().toString().replace("-", "").take(16)}"
                 batch.set(
                     wsRef.collection("notifications").document(notifId),
@@ -4377,7 +4595,7 @@ class AermRepository(
                         "senderUid" to applicantUid,
                         "teamId" to cleanTeamId,
                         "type" to "leave_request",
-                        "title" to "Leave Request: $cleanName".take(140),
+                        "title" to leaveTitle,
                         "body" to notifBody,
                         "referenceId" to requestId,
                         "isRead" to false,
@@ -4388,6 +4606,13 @@ class AermRepository(
             }
 
             batch.commit().await()
+            dispatchInstantPush(
+                recipientUids = targets,
+                title = leaveTitle,
+                body = notifBody,
+                type = "leave_request",
+                referenceId = requestId
+            )
             Result.success(requestId)
         } catch (e: CancellationException) {
             throw e
@@ -4433,32 +4658,46 @@ class AermRepository(
                 )
             )
 
-            // Notify applicant of approval or decline
-            val notifId = "notif_${UUID.randomUUID().toString().replace("-", "").take(16)}"
-            val decisionTitle = if (approve) "Leave Approved" else "Leave Declined"
-            val decisionBody = if (approve) {
-                "Your leave request (${request.dateRangeLabel()}) was approved by $cleanReviewer. Your status will show On Leave."
+            // Notify applicant (and Owner if another Admin reviewed)
+            val (ownerUid, _) = resolveOwnerAndPushConfig()
+            val leaveDecTargets = listOfNotNull(
+                request.uid.takeIf { it.isNotBlank() },
+                ownerUid.takeIf { it.isNotBlank() && it != reviewerUid }
+            ).distinct()
+            val decisionTitle = (if (approve) "Leave Approved" else "Leave Declined").take(140)
+            val decisionBody = (if (approve) {
+                "${request.displayName.ifBlank { "Member" }}'s leave request (${request.dateRangeLabel()}) was approved by $cleanReviewer."
             } else {
-                "Your leave request (${request.dateRangeLabel()}) was declined by $cleanReviewer."
-            }
-            batch.set(
-                wsRef.collection("notifications").document(notifId),
-                mapOf(
-                    "workspaceId" to workspaceId,
-                    "recipientUid" to request.uid,
-                    "senderUid" to reviewerUid,
-                    "teamId" to request.teamId.ifBlank { "executive" }.take(60),
-                    "type" to "leave_request",
-                    "title" to decisionTitle.take(140),
-                    "body" to decisionBody.take(600),
-                    "referenceId" to request.id,
-                    "isRead" to false,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
+                "${request.displayName.ifBlank { "Member" }}'s leave request (${request.dateRangeLabel()}) was declined by $cleanReviewer."
+            }).take(600)
+            leaveDecTargets.forEach { targetUid ->
+                val notifId = "notif_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                batch.set(
+                    wsRef.collection("notifications").document(notifId),
+                    mapOf(
+                        "workspaceId" to workspaceId,
+                        "recipientUid" to targetUid,
+                        "senderUid" to reviewerUid,
+                        "teamId" to request.teamId.ifBlank { "executive" }.take(60),
+                        "type" to "leave_request",
+                        "title" to decisionTitle,
+                        "body" to decisionBody,
+                        "referenceId" to request.id,
+                        "isRead" to false,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
+            }
 
             batch.commit().await()
+            dispatchInstantPush(
+                recipientUids = leaveDecTargets,
+                title = decisionTitle,
+                body = decisionBody,
+                type = "leave_request",
+                referenceId = request.id
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -4521,24 +4760,40 @@ class AermRepository(
             val batch = db.batch()
             batch.set(db.document(path), payload)
 
-            val notifId = "notif_${UUID.randomUUID().toString().replace("-", "").take(16)}"
-            batch.set(
-                wsRef.collection("notifications").document(notifId),
-                mapOf(
-                    "workspaceId" to workspaceId,
-                    "recipientUid" to request.uid,
-                    "senderUid" to cancellerUid,
-                    "teamId" to request.teamId.ifBlank { "executive" }.take(60),
-                    "type" to "leave_request",
-                    "title" to "Leave Cancelled",
-                    "body" to "Your approved leave (${request.dateRangeLabel()}) was cancelled by $cleanCanceller.".take(600),
-                    "referenceId" to request.id,
-                    "isRead" to false,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val (ownerUid, _) = resolveOwnerAndPushConfig()
+            val cancelTargets = listOfNotNull(
+                request.uid.takeIf { it.isNotBlank() },
+                ownerUid.takeIf { it.isNotBlank() && it != cancellerUid }
+            ).distinct()
+            val cancelTitle = "Leave Cancelled"
+            val cancelBody = "${request.displayName.ifBlank { "Member" }}'s approved leave (${request.dateRangeLabel()}) was cancelled by $cleanCanceller.".take(600)
+            cancelTargets.forEach { targetUid ->
+                val notifId = "notif_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                batch.set(
+                    wsRef.collection("notifications").document(notifId),
+                    mapOf(
+                        "workspaceId" to workspaceId,
+                        "recipientUid" to targetUid,
+                        "senderUid" to cancellerUid,
+                        "teamId" to request.teamId.ifBlank { "executive" }.take(60),
+                        "type" to "leave_request",
+                        "title" to cancelTitle,
+                        "body" to cancelBody,
+                        "referenceId" to request.id,
+                        "isRead" to false,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
+            }
             batch.commit().await()
+            dispatchInstantPush(
+                recipientUids = cancelTargets,
+                title = cancelTitle,
+                body = cancelBody,
+                type = "leave_request",
+                referenceId = request.id
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -4811,37 +5066,47 @@ class AermRepository(
             }
             batch.set(db.document(path), annPayload)
 
-            val eligibleRecipients = if (isPriorityNotice) {
+            val (ownerUid, _) = resolveOwnerAndPushConfig()
+            val baseRecipientUids = if (isPriorityNotice) {
                 // Priority notices reach ALL targeted non-suspended members (including Leaders & Inactive).
-                resolvedNoticeTargets.take(450)
+                resolvedNoticeTargets.map { it.uid }
             } else {
                 // Regular announcements exclude Leaders & Suspended members.
                 nonSuspendedRecipients.filter { m ->
                     m.role != MemberRole.LEADER.key &&
                         (safeScope == "all_teams" || m.belongsToTeam(safeTargetTeamId) || m.isAdminOrOwner())
-                }.distinctBy { it.uid }.take(450)
+                }.map { it.uid }
             }
+            val ownerUidsFromPool = nonSuspendedRecipients
+                .filter { it.role == MemberRole.OWNER.key || it.email.equals(DESIGNATED_OWNER_EMAIL, ignoreCase = true) }
+                .map { it.uid }
+            val finalNotifUids = (baseRecipientUids + ownerUidsFromPool + listOfNotNull(ownerUid.takeIf { it.isNotBlank() }))
+                .distinct()
+                .take(450)
 
             val notifType = if (isPriorityNotice) "notice" else "announcement"
             val notifPrefix = if (isPriorityNotice) "PRIORITY NOTICE" else "Announcement"
-            eligibleRecipients.forEach { member ->
-                val notifId = "${if (isPriorityNotice) "notice" else "ann"}_${announcementId}_${member.uid}"
+            val annNotifTitle = "$notifPrefix ($safeTargetTeamName): $safeTitle".take(140)
+            val annNotifBody = "By $safeAuthor: ${safeBody.take(160)}".take(600)
+            finalNotifUids.forEach { recipientUid ->
+                val member = nonSuspendedRecipients.firstOrNull { it.uid == recipientUid }
+                val notifId = "${if (isPriorityNotice) "notice" else "ann"}_${announcementId}_${recipientUid}"
                 val notifRef = db.collection("workspaces").document(workspaceId)
                     .collection("notifications").document(notifId)
                 val notifTeamId = when (safeScope) {
-                    "all_teams", "individual" -> member.teamId.ifBlank { "all" }
+                    "all_teams", "individual" -> member?.teamId?.ifBlank { "all" } ?: "all"
                     else -> safeTargetTeamId
                 }.take(60)
                 batch.set(
                     notifRef,
                     mapOf(
                         "workspaceId" to workspaceId,
-                        "recipientUid" to member.uid,
+                        "recipientUid" to recipientUid,
                         "senderUid" to uid,
                         "teamId" to notifTeamId,
                         "type" to notifType,
-                        "title" to "$notifPrefix ($safeTargetTeamName): $safeTitle".take(140),
-                        "body" to "By $safeAuthor: ${safeBody.take(160)}".take(600),
+                        "title" to annNotifTitle,
+                        "body" to annNotifBody,
                         "referenceId" to announcementId,
                         "isRead" to false,
                         "createdAt" to FieldValue.serverTimestamp(),
@@ -4851,6 +5116,14 @@ class AermRepository(
             }
 
             batch.commit().await()
+            dispatchInstantPush(
+                recipientUids = finalNotifUids,
+                title = annNotifTitle,
+                body = annNotifBody,
+                type = notifType,
+                referenceId = announcementId,
+                notificationId = "${if (isPriorityNotice) "notice" else "ann"}_$announcementId"
+            )
             Result.success(announcementId)
         } catch (e: CancellationException) {
             throw e

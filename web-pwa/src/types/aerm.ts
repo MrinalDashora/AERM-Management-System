@@ -1,0 +1,360 @@
+import type { Timestamp } from 'firebase/firestore';
+
+export const WORKSPACE_ID = 'aerm_main';
+export const DESIGNATED_OWNER_EMAIL = 'tanujkumar2405@gmail.com';
+
+export type MemberRole = 'owner' | 'admin' | 'core' | 'team_head' | 'leader' | 'member';
+export type AccountStatus = 'active' | 'inactive' | 'suspended';
+export type TaskStatus = 'not_started' | 'ongoing' | 'completed';
+export type MeetingPlatform = 'google_meet' | 'zoom' | 'other';
+export type AttendanceStatus = 'present' | 'remote' | 'half_day' | 'leave';
+export type LeaveRequestStatus = 'pending' | 'approved' | 'declined' | 'cancelled';
+
+export interface TeamDescriptor {
+  id: string;
+  name: string;
+}
+
+export interface SystemConfig {
+  id: string;
+  ownerUid: string;
+  ownerEmail: string;
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  techMemberUids: string[];
+  otaManifestUrl?: string;
+  latestVersionName?: string;
+  latestVersionCode?: number;
+  minSupportedVersionCode?: number;
+  mandatoryUpdate?: boolean;
+  releaseNotes?: string;
+  apkDownloadUrl?: string;
+  apkSha256?: string;
+  pushApiBaseUrl?: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface WorkspaceMeta {
+  id: string;
+  workspaceId: string;
+  name: string;
+  teamIds: string[];
+  teamNames: string[];
+  adminUids: string[];
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface WorkspaceMembership {
+  id: string;
+  uid: string;
+  workspaceId: string;
+  memberIdDisplay: string;
+  memberIdNormalized: string;
+  teamId: string;
+  teamName: string;
+  teamIds?: string[];
+  teamNames?: string[];
+  teamRoles?: Record<string, string>;
+  role: MemberRole;
+  isTechMember: boolean;
+  accountStatus?: AccountStatus;
+  lastSeenAt?: Timestamp | null;
+  designation: string;
+  displayName: string;
+  photoBase64?: string | null;
+  email: string;
+  allowedViewerUids: string[];
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface MemberSlot {
+  id: string;
+  workspaceId: string;
+  memberIdDisplay: string;
+  memberIdNormalized: string;
+  teamId: string;
+  teamName: string;
+  role: MemberRole;
+  designation: string;
+  isTechMember: boolean;
+  assignedEmail?: string | null;
+  claimedByUid: string;
+  createdByUid: string;
+  workspaceAdminUids: string[];
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface MemberPrivatePii {
+  uid: string;
+  workspaceId: string;
+  fullName: string;
+  email: string;
+  phoneNumber: string;
+  aadhaarNumber: string;
+  dateOfBirth: string;
+  designation: string;
+  teamName: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface WorkspaceTask {
+  id: string;
+  workspaceId: string;
+  title: string;
+  description: string;
+  teamId: string;
+  teamName: string;
+  assigneeUids: string[];
+  assigneeNames: string[];
+  allowedViewerUids: string[];
+  deadlineEpochMs: number;
+  requiredHours: number;
+  status: TaskStatus;
+  checkpointIds: string[];
+  checkpointTitles: string[];
+  checkpointDoneFlags: boolean[];
+  acceptedByUids?: string[];
+  acceptedAtByUid?: Record<string, number>;
+  requiresAcceptance?: boolean;
+  isPriority?: boolean;
+  createdByUid: string;
+  createdByName: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface FeedPost {
+  id: string;
+  workspaceId: string;
+  authorUid: string;
+  authorName: string;
+  teamId: string;
+  teamName: string;
+  caption: string;
+  linkedTaskId?: string | null;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  driveFileId: string;
+  driveWebUrl: string;
+  storageOwnerEmail: string;
+  allowedViewerUids: string[];
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface WorkspaceMeeting {
+  id: string;
+  workspaceId: string;
+  subject: string;
+  description: string;
+  platform: MeetingPlatform;
+  meetingLink: string;
+  scheduledAtEpochMs: number;
+  organizerUid: string;
+  organizerName: string;
+  scope: 'all_teams' | 'specific_team' | 'multi_team' | 'individual';
+  targetTeamId: string;
+  targetTeamName: string;
+  targetTeamIds?: string[];
+  targetTeamNames?: string[];
+  invitedMemberUids?: string[];
+  invitedMemberNames?: string[];
+  allowedViewerUids: string[];
+  status?: 'scheduled' | 'completed';
+  momSummary?: string;
+  momFileName?: string;
+  isDeleted?: boolean;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface MeetingRequest {
+  id: string;
+  workspaceId: string;
+  requestedByUid: string;
+  requestedByName: string;
+  teamId: string;
+  teamName: string;
+  subject: string;
+  description: string;
+  platform: MeetingPlatform;
+  meetingLink: string;
+  scheduledAtEpochMs: number;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewedByUid: string;
+  reviewedByName?: string;
+  invitedMemberUids?: string[];
+  invitedMemberNames?: string[];
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface WorkspaceAnnouncement {
+  id: string;
+  workspaceId: string;
+  title: string;
+  body: string;
+  scope: 'all_teams' | 'specific_team' | 'individual';
+  targetTeamId: string;
+  targetTeamName: string;
+  authorUid: string;
+  authorName: string;
+  authorRole: MemberRole;
+  isPriorityNotice?: boolean;
+  targetMemberUids?: string[];
+  targetMemberNames?: string[];
+  seenByUids?: string[];
+  fileName?: string;
+  hasInlineAttachment?: boolean;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface AttendanceRecord {
+  id: string;
+  workspaceId: string;
+  uid: string;
+  displayName: string;
+  teamId: string;
+  teamName: string;
+  dateKey: string;
+  status: AttendanceStatus;
+  note: string;
+  markedByUid: string;
+  markedByName: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface LeaveRequest {
+  id: string;
+  workspaceId: string;
+  uid: string;
+  displayName: string;
+  teamId: string;
+  teamName: string;
+  startDateKey: string;
+  endDateKey: string;
+  reason: string;
+  status: LeaveRequestStatus;
+  reviewedByUid: string;
+  reviewedByName: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface MemberJoinRequest {
+  id: string;
+  workspaceId: string;
+  requestedByUid: string;
+  requestedByName: string;
+  teamId: string;
+  teamName: string;
+  memberIdDisplay: string;
+  memberIdNormalized: string;
+  assignedEmail: string;
+  designation: string;
+  requestedRole: 'member' | 'leader';
+  status: 'pending' | 'approved' | 'rejected';
+  reviewedByUid: string;
+  reviewedByName?: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface WorkspaceNotification {
+  id: string;
+  workspaceId: string;
+  recipientUid: string;
+  senderUid: string;
+  teamId: string;
+  type: 'task' | 'meeting' | 'meeting_request' | 'announcement' | 'notice' | 'member_request' | 'leave_request' | 'security' | 'system';
+  title: string;
+  body: string;
+  referenceId: string;
+  isRead: boolean;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export const ROLE_LABELS: Record<MemberRole, string> = {
+  owner: 'Owner',
+  admin: 'Admin',
+  core: 'Core',
+  team_head: 'Team Head',
+  leader: 'Team Leader',
+  member: 'Member',
+};
+
+export function memberTeamIds(m: WorkspaceMembership | null | undefined): string[] {
+  if (!m) return [];
+  const list = [...(m.teamIds || []), m.teamId].filter(Boolean);
+  return Array.from(new Set(list));
+}
+
+export function belongsToTeam(m: WorkspaceMembership | null | undefined, teamId: string): boolean {
+  if (!m || !teamId) return false;
+  return memberTeamIds(m).includes(teamId);
+}
+
+export function roleForTeam(m: WorkspaceMembership | null | undefined, teamId: string): MemberRole {
+  if (!m) return 'member';
+  if (m.role === 'owner' || m.role === 'admin' || m.role === 'core') return m.role;
+  const scoped = m.teamRoles?.[teamId];
+  if (scoped && scoped in ROLE_LABELS) return scoped as MemberRole;
+  return m.role;
+}
+
+export function isTechPersonnel(m: WorkspaceMembership | null | undefined, sys: SystemConfig | null): boolean {
+  if (!m) return false;
+  if (m.isTechMember) return true;
+  if (sys?.techMemberUids?.includes(m.uid)) return true;
+  const hay = [m.teamId, m.teamName, ...(m.teamIds || []), ...(m.teamNames || [])]
+    .join(' ')
+    .toLowerCase();
+  return hay.includes('tech');
+}
+
+export function formatTimestamp(ts?: Timestamp | null): string {
+  if (!ts) return 'Just now';
+  const date = typeof ts.toDate === 'function' ? ts.toDate() : new Date();
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+export function formatEpoch(ms: number): string {
+  if (!ms) return 'No date';
+  return new Date(ms).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+export function todayDateKey(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}

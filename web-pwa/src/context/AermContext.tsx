@@ -1,0 +1,598 @@
+import React, { createContext, useContext, useEffect, useMemo, useState, useCallback } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
+import { auth, db, isFirebaseConfigured, registerWebPushToken, unregisterWebPushToken } from '../lib/firebase';
+import { touchLastSeen } from '../lib/repository';
+import {
+  WORKSPACE_ID,
+  DESIGNATED_OWNER_EMAIL,
+  memberTeamIds,
+  isTechPersonnel,
+  type AttendanceRecord,
+  type FeedPost,
+  type LeaveRequest,
+  type MeetingRequest,
+  type MemberJoinRequest,
+  type MemberSlot,
+  type SystemConfig,
+  type TeamDescriptor,
+  type WorkspaceAnnouncement,
+  type WorkspaceMeeting,
+  type WorkspaceMembership,
+  type WorkspaceMeta,
+  type WorkspaceNotification,
+  type WorkspaceTask,
+} from '../types/aerm';
+
+export interface ToastState {
+  message: string;
+  isError?: boolean;
+}
+
+interface AermContextValue {
+  firebaseReady: boolean;
+  authLoading: boolean;
+  user: User | null;
+  systemConfig: SystemConfig | null;
+  workspaceMeta: WorkspaceMeta | null;
+  teams: TeamDescriptor[];
+  memberships: WorkspaceMembership[];
+  myMembership: WorkspaceMembership | null;
+  membershipLoaded: boolean;
+  isOwner: boolean;
+  isAdminOrOwner: boolean;
+  isCore: boolean;
+  isTech: boolean;
+  tasks: WorkspaceTask[];
+  meetings: WorkspaceMeeting[];
+  meetingRequests: MeetingRequest[];
+  announcements: WorkspaceAnnouncement[];
+  feedPosts: FeedPost[];
+  attendance: AttendanceRecord[];
+  leaveRequests: LeaveRequest[];
+  memberSlots: MemberSlot[];
+  memberRequests: MemberJoinRequest[];
+  notifications: WorkspaceNotification[];
+  unreadNotificationsCount: number;
+  unreadPriorityNotices: WorkspaceAnnouncement[];
+  pushEnabled: boolean;
+  enablePushNotifications: () => Promise<void>;
+  toast: ToastState | null;
+  showToast: (message: string, isError?: boolean) => void;
+  clearToast: () => void;
+}
+
+const AermContext = createContext<AermContextValue | null>(null);
+
+export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [authLoading, setAuthLoading] = useState(true);
+  const [user, setUser] = useState<User | null>(null);
+  const [systemConfig, setSystemConfig] = useState<SystemConfig | null>(null);
+  const [workspaceMeta, setWorkspaceMeta] = useState<WorkspaceMeta | null>(null);
+  const [memberships, setMemberships] = useState<WorkspaceMembership[]>([]);
+  const [myMembership, setMyMembership] = useState<WorkspaceMembership | null>(null);
+  const [membershipLoaded, setMembershipLoaded] = useState(false);
+
+  const [tasks, setTasks] = useState<WorkspaceTask[]>([]);
+  const [meetings, setMeetings] = useState<WorkspaceMeeting[]>([]);
+  const [meetingRequests, setMeetingRequests] = useState<MeetingRequest[]>([]);
+  const [announcements, setAnnouncements] = useState<WorkspaceAnnouncement[]>([]);
+  const [feedPosts, setFeedPosts] = useState<FeedPost[]>([]);
+  const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
+  const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
+  const [memberSlots, setMemberSlots] = useState<MemberSlot[]>([]);
+  const [memberRequests, setMemberRequests] = useState<MemberJoinRequest[]>([]);
+  const [notifications, setNotifications] = useState<WorkspaceNotification[]>([]);
+  const [pushEnabled, setPushEnabled] = useState(
+    typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted'
+  );
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const showToast = useCallback((message: string, isError = false) => {
+    setToast({ message, isError });
+  }, []);
+
+  const clearToast = useCallback(() => setToast(null), []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 4200);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // 1. Auth listener
+  useEffect(() => {
+    if (!isFirebaseConfigured || !auth) {
+      setAuthLoading(false);
+      return;
+    }
+    return onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setAuthLoading(false);
+      if (!u) {
+        setMyMembership(null);
+        setMembershipLoaded(false);
+        setMemberships([]);
+        setTasks([]);
+        setMeetings([]);
+        setAnnouncements([]);
+        setNotifications([]);
+      }
+    });
+  }, []);
+
+  // 2. Core global docs (systemConfig, myMembership)
+  useEffect(() => {
+    if (!user || !db) return;
+    const unsubs: Array<() => void> = [];
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'systemConfig', 'global'),
+        (snap) => {
+          setSystemConfig(snap.exists() ? ({ id: snap.id, ...snap.data() } as SystemConfig) : null);
+        },
+        () => {}
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'workspaces', WORKSPACE_ID, 'memberships', user.uid),
+        (snap) => {
+          setMyMembership(snap.exists() ? ({ id: snap.id, ...snap.data() } as WorkspaceMembership) : null);
+          setMembershipLoaded(true);
+        },
+        () => {
+          setMembershipLoaded(true);
+        }
+      )
+    );
+
+    return () => unsubs.forEach((u) => u());
+  }, [user]);
+
+  const isOwner = useMemo(() => {
+    if (!user) return false;
+    const email = (user.email || '').trim().toLowerCase();
+    return (
+      systemConfig?.ownerUid === user.uid ||
+      email === DESIGNATED_OWNER_EMAIL ||
+      myMembership?.role === 'owner'
+    );
+  }, [user, systemConfig, myMembership]);
+
+  const isAdminOrOwner = useMemo(
+    () => isOwner || myMembership?.role === 'admin',
+    [isOwner, myMembership]
+  );
+
+  const isCore = useMemo(() => myMembership?.role === 'core', [myMembership]);
+
+  const isTech = useMemo(
+    () => isOwner || isTechPersonnel(myMembership, systemConfig),
+    [isOwner, myMembership, systemConfig]
+  );
+
+  const accountStatus = myMembership?.accountStatus || 'active';
+  const canAccessWorkspace = Boolean(user && (isOwner || (myMembership && accountStatus === 'active')));
+
+  // 3. Last Seen heartbeat & Suspended push cleanup
+  useEffect(() => {
+    if (!user || !myMembership) return;
+    if (!isOwner && accountStatus === 'suspended') {
+      void unregisterWebPushToken(user.uid);
+      return;
+    }
+    if (accountStatus === 'active') {
+      void touchLastSeen().catch(() => {});
+      const interval = setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          void touchLastSeen().catch(() => {});
+        }
+      }, 150_000);
+      return () => clearInterval(interval);
+    }
+  }, [user, myMembership, isOwner, accountStatus]);
+
+  // 4. Real-time workspace subscriptions aligned 1:1 with firestore.rules list predicates
+  useEffect(() => {
+    if (!user || !db || !canAccessWorkspace) return;
+    const unsubs: Array<() => void> = [];
+    const uid = user.uid;
+    const myTeams = memberTeamIds(myMembership);
+
+    // Workspace meta
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'workspaces', WORKSPACE_ID),
+        (snap) => {
+          setWorkspaceMeta(snap.exists() ? ({ id: snap.id, ...snap.data() } as WorkspaceMeta) : null);
+        },
+        () => {}
+      )
+    );
+
+    // Memberships directory
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'workspaces', WORKSPACE_ID, 'memberships'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceMembership));
+          list.sort((a, b) => a.displayName.localeCompare(b.displayName));
+          setMemberships(list);
+        },
+        () => {}
+      )
+    );
+
+    // Notifications (strictly single-field recipientUid == uid — zero composite index!)
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'workspaces', WORKSPACE_ID, 'notifications'), where('recipientUid', '==', uid)),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceNotification));
+          list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+          setNotifications(list);
+        },
+        () => {}
+      )
+    );
+
+    // Tasks (Admin/Owner sees all; members query per team)
+    if (isAdminOrOwner) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'workspaces', WORKSPACE_ID, 'tasks'),
+          (snap) => {
+            const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceTask));
+            list.sort((a, b) => (a.deadlineEpochMs || 0) - (b.deadlineEpochMs || 0));
+            setTasks(list);
+          },
+          () => {}
+        )
+      );
+    } else if (myTeams.length > 0) {
+      const byTeam = new Map<string, WorkspaceTask[]>();
+      const flushTasks = () => {
+        const merged = Array.from(new Map(Array.from(byTeam.values()).flat().map((t) => [t.id, t])).values());
+        merged.sort((a, b) => (a.deadlineEpochMs || 0) - (b.deadlineEpochMs || 0));
+        setTasks(merged);
+      };
+      myTeams.forEach((tid) => {
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, 'workspaces', WORKSPACE_ID, 'tasks'), where('teamId', '==', tid)),
+            (snap) => {
+              byTeam.set(tid, snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceTask)));
+              flushTasks();
+            },
+            () => {}
+          )
+        );
+      });
+    }
+
+    // Meetings (Admin/Owner sees all; others merge all_teams + myTeams + allowedViewerUids)
+    if (isAdminOrOwner) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'workspaces', WORKSPACE_ID, 'meetings'),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => ({ id: d.id, ...d.data() } as WorkspaceMeeting))
+              .filter((m) => !m.isDeleted);
+            list.sort((a, b) => (b.scheduledAtEpochMs || 0) - (a.scheduledAtEpochMs || 0));
+            setMeetings(list);
+          },
+          () => {}
+        )
+      );
+    } else {
+      const buckets = new Map<string, WorkspaceMeeting[]>();
+      const flushMeetings = () => {
+        const merged = Array.from(new Map(Array.from(buckets.values()).flat().map((m) => [m.id, m])).values())
+          .filter((m) => !m.isDeleted);
+        merged.sort((a, b) => (b.scheduledAtEpochMs || 0) - (a.scheduledAtEpochMs || 0));
+        setMeetings(merged);
+      };
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'workspaces', WORKSPACE_ID, 'meetings'), where('targetTeamId', '==', 'all')),
+          (snap) => {
+            buckets.set('all', snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceMeeting)));
+            flushMeetings();
+          },
+          () => {}
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'workspaces', WORKSPACE_ID, 'meetings'), where('allowedViewerUids', 'array-contains', uid)),
+          (snap) => {
+            buckets.set('viewer', snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceMeeting)));
+            flushMeetings();
+          },
+          () => {}
+        )
+      );
+    }
+
+    // Meeting Requests
+    if (isAdminOrOwner) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'workspaces', WORKSPACE_ID, 'meetingRequests'),
+          (snap) => {
+            const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as MeetingRequest));
+            list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+            setMeetingRequests(list);
+          },
+          () => {}
+        )
+      );
+    } else if (myMembership?.role === 'team_head' || myMembership?.role === 'leader') {
+      const qRef =
+        myMembership.role === 'team_head'
+          ? query(collection(db, 'workspaces', WORKSPACE_ID, 'meetingRequests'), where('teamId', '==', myMembership.teamId))
+          : query(collection(db, 'workspaces', WORKSPACE_ID, 'meetingRequests'), where('requestedByUid', '==', uid));
+      unsubs.push(
+        onSnapshot(
+          qRef,
+          (snap) => {
+            const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as MeetingRequest));
+            list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+            setMeetingRequests(list);
+          },
+          () => {}
+        )
+      );
+    }
+
+    // Announcements & Priority Notices
+    if (isAdminOrOwner || isCore) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'workspaces', WORKSPACE_ID, 'announcements'),
+          (snap) => {
+            const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceAnnouncement));
+            list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+            setAnnouncements(list);
+          },
+          () => {}
+        )
+      );
+    } else {
+      const buckets = new Map<string, WorkspaceAnnouncement[]>();
+      const flushAnns = () => {
+        const merged = Array.from(new Map(Array.from(buckets.values()).flat().map((a) => [a.id, a])).values());
+        merged.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+        setAnnouncements(merged);
+      };
+      // Individual priority notices targeted to me (works for Leaders too!)
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'workspaces', WORKSPACE_ID, 'announcements'), where('targetMemberUids', 'array-contains', uid)),
+          (snap) => {
+            buckets.set('indiv', snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceAnnouncement)));
+            flushAnns();
+          },
+          () => {}
+        )
+      );
+      if (myMembership?.role !== 'leader') {
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, 'workspaces', WORKSPACE_ID, 'announcements'), where('targetTeamId', '==', 'all')),
+            (snap) => {
+              buckets.set('all', snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceAnnouncement)));
+              flushAnns();
+            },
+            () => {}
+          )
+        );
+        myTeams.forEach((tid) => {
+          unsubs.push(
+            onSnapshot(
+              query(collection(db, 'workspaces', WORKSPACE_ID, 'announcements'), where('targetTeamId', '==', tid)),
+              (snap) => {
+                buckets.set(`team_${tid}`, snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceAnnouncement)));
+                flushAnns();
+              },
+              () => {}
+            )
+          );
+        });
+      }
+    }
+
+    // Feed Posts
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'workspaces', WORKSPACE_ID, 'feedPosts'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as FeedPost));
+          list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+          setFeedPosts(list);
+        },
+        () => {}
+      )
+    );
+
+    // Attendance
+    if (isAdminOrOwner || isCore) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'workspaces', WORKSPACE_ID, 'attendance'),
+          (snap) => {
+            setAttendance(snap.docs.map((d) => ({ id: d.id, ...d.data() } as AttendanceRecord)));
+          },
+          () => {}
+        )
+      );
+    } else if (myMembership?.role === 'team_head' || myMembership?.role === 'leader') {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'workspaces', WORKSPACE_ID, 'attendance'), where('teamId', '==', myMembership.teamId)),
+          (snap) => {
+            setAttendance(snap.docs.map((d) => ({ id: d.id, ...d.data() } as AttendanceRecord)));
+          },
+          () => {}
+        )
+      );
+    } else {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'workspaces', WORKSPACE_ID, 'attendance'), where('uid', '==', uid)),
+          (snap) => {
+            setAttendance(snap.docs.map((d) => ({ id: d.id, ...d.data() } as AttendanceRecord)));
+          },
+          () => {}
+        )
+      );
+    }
+
+    // Leave Requests
+    if (isAdminOrOwner) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'workspaces', WORKSPACE_ID, 'leaveRequests'),
+          (snap) => {
+            const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as LeaveRequest));
+            list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+            setLeaveRequests(list);
+          },
+          () => {}
+        )
+      );
+    } else {
+      const buckets = new Map<string, LeaveRequest[]>();
+      const flushLeaves = () => {
+        const merged = Array.from(new Map(Array.from(buckets.values()).flat().map((l) => [l.id, l])).values());
+        merged.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+        setLeaveRequests(merged);
+      };
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'workspaces', WORKSPACE_ID, 'leaveRequests'), where('uid', '==', uid)),
+          (snap) => {
+            buckets.set('mine', snap.docs.map((d) => ({ id: d.id, ...d.data() } as LeaveRequest)));
+            flushLeaves();
+          },
+          () => {}
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'workspaces', WORKSPACE_ID, 'leaveRequests'), where('status', '==', 'approved')),
+          (snap) => {
+            buckets.set('approved', snap.docs.map((d) => ({ id: d.id, ...d.data() } as LeaveRequest)));
+            flushLeaves();
+          },
+          () => {}
+        )
+      );
+    }
+
+    // Admin Slots & Join Requests
+    if (isAdminOrOwner || isCore) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'workspaces', WORKSPACE_ID, 'memberSlots'),
+          (snap) => {
+            setMemberSlots(snap.docs.map((d) => ({ id: d.id, ...d.data() } as MemberSlot)));
+          },
+          () => {}
+        )
+      );
+    }
+    if (isAdminOrOwner) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'workspaces', WORKSPACE_ID, 'memberRequests'),
+          (snap) => {
+            setMemberRequests(snap.docs.map((d) => ({ id: d.id, ...d.data() } as MemberJoinRequest)));
+          },
+          () => {}
+        )
+      );
+    }
+
+    return () => unsubs.forEach((u) => u());
+  }, [user, canAccessWorkspace, isAdminOrOwner, isCore, myMembership]);
+
+  const teams = useMemo<TeamDescriptor[]>(() => {
+    if (!workspaceMeta) return [];
+    return (workspaceMeta.teamIds || []).map((id, idx) => ({
+      id,
+      name: workspaceMeta.teamNames?.[idx] || id,
+    }));
+  }, [workspaceMeta]);
+
+  const unreadNotificationsCount = useMemo(
+    () => notifications.filter((n) => !n.isRead).length,
+    [notifications]
+  );
+
+  const unreadPriorityNotices = useMemo(() => {
+    if (!user) return [];
+    return announcements.filter(
+      (a) =>
+        a.isPriorityNotice === true &&
+        a.authorUid !== user.uid &&
+        !(a.seenByUids || []).includes(user.uid)
+    );
+  }, [announcements, user]);
+
+  const enablePushNotifications = useCallback(async () => {
+    if (!user) return;
+    const result = await registerWebPushToken(user.uid);
+    if (result.enabled) {
+      setPushEnabled(true);
+      showToast('Instant Push Notifications enabled for this device!');
+    } else {
+      showToast(result.reason || 'Could not enable push notifications.', true);
+    }
+  }, [user, showToast]);
+
+  const value: AermContextValue = {
+    firebaseReady: isFirebaseConfigured,
+    authLoading,
+    user,
+    systemConfig,
+    workspaceMeta,
+    teams,
+    memberships,
+    myMembership,
+    membershipLoaded,
+    isOwner,
+    isAdminOrOwner,
+    isCore,
+    isTech,
+    tasks,
+    meetings,
+    meetingRequests,
+    announcements,
+    feedPosts,
+    attendance,
+    leaveRequests,
+    memberSlots,
+    memberRequests,
+    notifications,
+    unreadNotificationsCount,
+    unreadPriorityNotices,
+    pushEnabled,
+    enablePushNotifications,
+    toast,
+    showToast,
+    clearToast,
+  };
+
+  return <AermContext.Provider value={value}>{children}</AermContext.Provider>;
+};
+
+export function useAerm(): AermContextValue {
+  const ctx = useContext(AermContext);
+  if (!ctx) throw new Error('useAerm must be used inside AermProvider');
+  return ctx;
+}

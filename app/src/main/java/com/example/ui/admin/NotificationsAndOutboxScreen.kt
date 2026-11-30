@@ -109,12 +109,12 @@ fun NotificationsAndOutboxScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Closed-App Background Alerts",
+                            text = "Instant Push Notifications",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "For instant notifications even when AERM is closed, set Battery to Unrestricted and allow High-Priority Alerts.",
+                            text = "Powered by Firebase Cloud Messaging (FCM) — alerts arrive automatically even when AERM is closed, with no battery settings changes required.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -139,24 +139,7 @@ fun NotificationsAndOutboxScreen(
                                 },
                                 modifier = Modifier.testTag("open_notif_settings_button")
                             ) {
-                                Text("Alert Settings", style = MaterialTheme.typography.labelMedium)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    runCatching {
-                                        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                                            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                                        } else {
-                                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                                data = Uri.parse("package:${context.packageName}")
-                                            }
-                                        }
-                                        context.startActivity(intent)
-                                    }
-                                },
-                                modifier = Modifier.testTag("open_battery_settings_button")
-                            ) {
-                                Text("Battery Unrestricted", style = MaterialTheme.typography.labelMedium)
+                                Text("Notification Channels", style = MaterialTheme.typography.labelMedium)
                             }
                             TextButton(
                                 onClick = {
@@ -165,7 +148,7 @@ fun NotificationsAndOutboxScreen(
                                 },
                                 modifier = Modifier.testTag("sync_background_alerts_button")
                             ) {
-                                Text("Sync Now", style = MaterialTheme.typography.labelMedium)
+                                Text("Refresh Alerts", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }

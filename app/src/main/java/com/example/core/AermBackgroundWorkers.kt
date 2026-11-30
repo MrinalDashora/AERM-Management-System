@@ -1,18 +1,20 @@
 package com.example.core
 
 import android.content.Context
+import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.example.R
 import com.example.data.model.WorkspaceNotification
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.tasks.await
 
 /**
  * Fires exact scheduled OS reminders (24h/12h task deadlines and 30m meeting reminders)
- * even when the app is completely closed.
+ * even when the app is completely closed, while respecting Suspended account policy.
  */
 class ReminderNotificationWorker(
     appContext: Context,
@@ -20,11 +22,33 @@ class ReminderNotificationWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        val currentUid = runCatching { Firebase.auth.currentUser?.uid }.getOrNull().orEmpty()
+        if (currentUid.isBlank()) return Result.success()
+
         val channelId = inputData.getString(KEY_CHANNEL_ID) ?: AermNotificationManager.CHANNEL_ALERTS
         val notifKey = inputData.getString(KEY_NOTIF_KEY) ?: "reminder_${System.currentTimeMillis()}"
         val title = inputData.getString(KEY_TITLE).orEmpty()
         val body = inputData.getString(KEY_BODY).orEmpty()
         if (title.isBlank() && body.isBlank()) return Result.success()
+
+        // Verify account is not suspended before displaying reminder
+        val isSuspended = runCatching {
+            val db = FirebaseFirestore.getInstance(
+                applicationContext.getString(R.string.firestore_database_id)
+            )
+            val snap = db.collection("workspaces")
+                .document("aerm_main")
+                .collection("memberships")
+                .document(currentUid)
+                .get()
+                .await()
+            snap.getString("accountStatus")?.trim()?.lowercase() == "suspended"
+        }.getOrDefault(false)
+
+        if (isSuspended) {
+            AermNotificationManager.cancelAllBackgroundWork(applicationContext)
+            return Result.success()
+        }
 
         AermNotificationManager.postSystemNotification(
             context = applicationContext,
@@ -45,9 +69,10 @@ class ReminderNotificationWorker(
 }
 
 /**
- * Periodically polls Firestore unread notifications for the signed-in user so new tasks,
- * announcements, meetings, and approvals trigger real Android system notifications with tone
- * even when the app is closed.
+ * Zero-composite-index background fallback sync worker.
+ * Queries notifications using a single-field filter (recipientUid == currentUid) and filters
+ * unread items client-side so it NEVER fails with Firestore FAILED_PRECONDITION.
+ * Primary instant closed-app delivery is handled via Firebase Cloud Messaging (FCM).
  */
 class BackgroundNotificationSyncWorker(
     appContext: Context,
@@ -79,32 +104,33 @@ class BackgroundNotificationSyncWorker(
             val accountStatus = memberSnap?.getString("accountStatus")?.trim()?.lowercase().orEmpty()
             if (accountStatus == "suspended") {
                 AermNotificationManager.cancelAllBackgroundWork(applicationContext)
+                AermFirebaseMessagingService.unregisterCurrentFcmToken(applicationContext)
                 return@runCatching Result.success()
             }
 
+            // Single-field query ONLY — avoids composite index requirement that previously broke closed-app polling
             val snap = db.collection("workspaces")
                 .document(workspaceId)
                 .collection("notifications")
                 .whereEqualTo("recipientUid", currentUid)
-                .whereEqualTo("isRead", false)
-                .limit(25)
+                .limit(60)
                 .get()
                 .await()
 
             val unread = snap.documents
-                .mapNotNull { it.toObject(WorkspaceNotification::class.java) }
+                .mapNotNull { it.toObject(WorkspaceNotification::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                .filter { !it.isRead && it.id.isNotBlank() }
                 .sortedBy { it.createdAt?.toDate()?.time ?: 0L }
 
             if (unread.isNotEmpty()) {
                 val delivered = prefs.getDeliveredNotificationIds()
-                val unseen = unread.filter { it.id.isNotBlank() && it.id !in delivered }
+                val cutoffMs = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+                val unseen = unread.filter { notif ->
+                    notif.id !in delivered && (notif.createdAt?.toDate()?.time ?: System.currentTimeMillis()) >= cutoffMs
+                }
                 if (unseen.isNotEmpty()) {
                     unseen.forEach { notif ->
-                        val channelId = when (notif.type) {
-                            "notice" -> AermNotificationManager.CHANNEL_PRIORITY_NOTICES
-                            "meeting", "meeting_request" -> AermNotificationManager.CHANNEL_MEETING_REMINDERS
-                            else -> AermNotificationManager.CHANNEL_ALERTS
-                        }
+                        val channelId = AermNotificationManager.channelForNotificationType(notif.type)
                         AermNotificationManager.postSystemNotification(
                             context = applicationContext,
                             channelId = channelId,
@@ -116,11 +142,9 @@ class BackgroundNotificationSyncWorker(
                     prefs.markNotificationsDelivered(unseen.map { it.id })
                 }
             }
-            // Chain next fast background check so notifications keep arriving when app is closed.
-            AermNotificationManager.scheduleFastBackgroundPulse(applicationContext, delayMinutes = 2L)
             Result.success()
-        }.getOrElse {
-            AermNotificationManager.scheduleFastBackgroundPulse(applicationContext, delayMinutes = 3L)
+        }.getOrElse { err ->
+            Log.w("AermBgWorker", "Fallback sync deferred: ${err.localizedMessage}")
             Result.retry()
         }
     }

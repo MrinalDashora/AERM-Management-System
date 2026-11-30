@@ -351,6 +351,22 @@
       "schema": { "$ref": "#/entities/UserAccount" },
       "description": "Global account anchor and workspace passcode credentials."
     },
+    "/users/{userId}/pushTokens/{tokenId}": {
+      "schema": {
+        "title": "PushToken",
+        "type": "object",
+        "properties": {
+          "uid": { "type": "string" },
+          "token": { "type": "string" },
+          "platform": { "type": "string", "enum": ["android", "web_ios", "web"] },
+          "deviceLabel": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        },
+        "required": ["uid", "token", "platform", "deviceLabel", "createdAt", "updatedAt"]
+      },
+      "description": "Private per-device FCM and iOS Web Push registration tokens."
+    },
     "/workspaces/{workspaceId}": {
       "schema": { "$ref": "#/entities/WorkspaceMeta" },
       "description": "Workspace metadata for aerm_main."

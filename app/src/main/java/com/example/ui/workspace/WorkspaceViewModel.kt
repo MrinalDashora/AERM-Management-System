@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import android.provider.OpenableColumns
 import com.example.core.AermBackupManager
+import com.example.core.AermFirebaseMessagingService
 import com.example.core.AermNotificationManager
 import com.example.core.BackupExportResult
 import com.example.core.BackupRestorePreview
@@ -602,31 +603,47 @@ class WorkspaceViewModel(
                 _mandatoryUpdateInfo.value = OtaUpdateManager.checkForMandatoryUpdate(sys)
             }
         }
-        // Enforce Suspended vs Active/Inactive background notification rules
+        // Enforce Suspended vs Active/Inactive background notification & FCM push rules
         if (appContext != null) {
             AermNotificationManager.ensureChannels(appContext)
             viewModelScope.launch {
-                myMembership.collect { membership ->
-                    if (membership?.isSuspendedAccount() == true) {
+                combine(myMembership, isGlobalOwner) { m, owner -> m to owner }.collect { (membership, isOwner) ->
+                    if (membership?.isSuspendedAccount() == true && !isOwner) {
                         AermNotificationManager.cancelAllBackgroundWork(appContext)
-                    } else if (membership != null) {
+                        AermFirebaseMessagingService.unregisterCurrentFcmToken(appContext)
+                    } else if (membership != null || isOwner) {
                         AermNotificationManager.ensureBackgroundNotificationSync(appContext)
+                        AermFirebaseMessagingService.syncCurrentFcmToken(appContext)
                     }
                 }
             }
-            // Keep 24h & 12h task deadline WorkManager reminders synced
+            // Keep 24h & 12h task deadline WorkManager reminders synced (Owner receives ALL org task deadlines)
             viewModelScope.launch {
-                tasksUiState.collect { state ->
-                    if (state is UiState.Success && myMembership.value?.isSuspendedAccount() != true) {
-                        AermNotificationManager.syncTaskDeadlineReminders(appContext, state.data, currentUserId)
+                combine(tasksUiState, isGlobalOwner, myMembership) { state, isOwner, membership ->
+                    Triple(state, isOwner || membership?.role == MemberRole.OWNER.key, membership)
+                }.collect { (state, isOwnerUser, membership) ->
+                    if (state is UiState.Success && (isOwnerUser || membership?.isSuspendedAccount() != true)) {
+                        AermNotificationManager.syncTaskDeadlineReminders(
+                            context = appContext,
+                            tasks = state.data,
+                            currentUid = currentUserId,
+                            includeAllTasksForOwner = isOwnerUser
+                        )
                     }
                 }
             }
-            // Keep 30-min meeting WorkManager reminders synced
+            // Keep 30-min meeting WorkManager reminders synced (Owner receives ALL org meeting reminders)
             viewModelScope.launch {
-                meetingsUiState.collect { state ->
-                    if (state is UiState.Success && myMembership.value?.isSuspendedAccount() != true) {
-                        AermNotificationManager.syncMeetingReminders(appContext, state.data, currentUserId)
+                combine(meetingsUiState, isGlobalOwner, myMembership) { state, isOwner, membership ->
+                    Triple(state, isOwner || membership?.role == MemberRole.OWNER.key, membership)
+                }.collect { (state, isOwnerUser, membership) ->
+                    if (state is UiState.Success && (isOwnerUser || membership?.isSuspendedAccount() != true)) {
+                        AermNotificationManager.syncMeetingReminders(
+                            context = appContext,
+                            meetings = state.data,
+                            currentUid = currentUserId,
+                            includeAllMeetingsForOwner = isOwnerUser
+                        )
                     }
                 }
             }
@@ -2567,6 +2584,21 @@ class WorkspaceViewModel(
                 postBanner(if (enabled) "Maintenance Mode ENABLED." else "Maintenance Mode DISABLED.")
             } else {
                 postBanner(res.exceptionOrNull()?.localizedMessage ?: "Only Tech Team members (and Owner) can toggle Maintenance Mode.", isError = true)
+            }
+        }
+    }
+
+    fun savePushApiBaseUrl(url: String) {
+        if (!hasOwnerAccess() && myMembership.value?.isAdminOrOwner() != true) {
+            postBanner("Access denied: Only Owner and Admins can configure the Push API / Web App URL.", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.updatePushApiBaseUrl(url)
+            if (res.isSuccess) {
+                postBanner("Instant Push & iOS Web App URL saved! All Android devices will now dispatch live FCM pushes.")
+            } else {
+                postBanner(res.exceptionOrNull()?.localizedMessage ?: "Could not save Push API URL.", isError = true)
             }
         }
     }

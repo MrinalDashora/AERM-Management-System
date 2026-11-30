@@ -25,6 +25,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.core.AermFirebaseMessagingService
 import com.example.core.AermNotificationManager
 import com.example.core.MandatoryUpdateInfo
 import com.example.core.OtaUpdateManager
@@ -214,9 +215,12 @@ private fun AermRootApp() {
                     viewModel = gateViewModel,
                     onSignOutGoogle = {
                         AermNotificationManager.cancelAllBackgroundWork(context.applicationContext)
-                        scope.launch { sessionPreferences.clearSession() }
-                        sessionNonce += 1
-                        GoogleSignInHelper.signOut(credentialManager, scope)
+                        scope.launch {
+                            AermFirebaseMessagingService.unregisterCurrentFcmToken(context.applicationContext)
+                            sessionPreferences.clearSession()
+                            sessionNonce += 1
+                            GoogleSignInHelper.signOut(credentialManager, scope)
+                        }
                     }
                 )
             }
@@ -244,9 +248,12 @@ private fun AermRootApp() {
                     viewModel = workspaceViewModel,
                     onSignOut = {
                         AermNotificationManager.cancelAllBackgroundWork(context.applicationContext)
-                        scope.launch { sessionPreferences.clearSession() }
-                        sessionNonce += 1
-                        GoogleSignInHelper.signOut(credentialManager, scope)
+                        scope.launch {
+                            AermFirebaseMessagingService.unregisterCurrentFcmToken(context.applicationContext)
+                            sessionPreferences.clearSession()
+                            sessionNonce += 1
+                            GoogleSignInHelper.signOut(credentialManager, scope)
+                        }
                     }
                 )
             }
