@@ -39,6 +39,9 @@ interface AermContextValue {
   memberships: WorkspaceMembership[];
   myMembership: WorkspaceMembership | null;
   membershipLoaded: boolean;
+  syncError: string | null;
+  retrySync: () => void;
+  applyClaimedMembership: (membership: WorkspaceMembership) => void;
   isOwner: boolean;
   isAdminOrOwner: boolean;
   isCore: boolean;
@@ -72,6 +75,8 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [memberships, setMemberships] = useState<WorkspaceMembership[]>([]);
   const [myMembership, setMyMembership] = useState<WorkspaceMembership | null>(null);
   const [membershipLoaded, setMembershipLoaded] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncEpoch, setSyncEpoch] = useState(0);
 
   const [tasks, setTasks] = useState<WorkspaceTask[]>([]);
   const [meetings, setMeetings] = useState<WorkspaceMeeting[]>([]);
@@ -121,36 +126,57 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   }, []);
 
+  const retrySync = useCallback(() => {
+    setSyncError(null);
+    setMembershipLoaded(false);
+    setSyncEpoch((n) => n + 1);
+  }, []);
+
+  const applyClaimedMembership = useCallback((membership: WorkspaceMembership) => {
+    setMyMembership(membership);
+    setMembershipLoaded(true);
+    setSyncError(null);
+  }, []);
+
   // 2. Core global docs (systemConfig, myMembership)
   useEffect(() => {
     if (!user || !db) return;
+    const firestore = db;
+    setSyncError(null);
     const unsubs: Array<() => void> = [];
 
     unsubs.push(
       onSnapshot(
-        doc(db, 'systemConfig', 'global'),
+        doc(firestore, 'systemConfig', 'global'),
         (snap) => {
           setSystemConfig(snap.exists() ? ({ id: snap.id, ...snap.data() } as SystemConfig) : null);
         },
-        () => {}
+        (err) => {
+          console.error('[AERM] systemConfig listener error:', err);
+        }
       )
     );
 
     unsubs.push(
       onSnapshot(
-        doc(db, 'workspaces', WORKSPACE_ID, 'memberships', user.uid),
+        doc(firestore, 'workspaces', WORKSPACE_ID, 'memberships', user.uid),
         (snap) => {
+          setSyncError(null);
           setMyMembership(snap.exists() ? ({ id: snap.id, ...snap.data() } as WorkspaceMembership) : null);
           setMembershipLoaded(true);
         },
-        () => {
+        (err) => {
+          console.error('[AERM] membership listener error:', err);
+          setSyncError(
+            `${err.code ? `[${err.code}] ` : ''}${err.message || 'Could not reach AERM Firestore database.'}`
+          );
           setMembershipLoaded(true);
         }
       )
     );
 
     return () => unsubs.forEach((u) => u());
-  }, [user]);
+  }, [user, syncEpoch]);
 
   const isOwner = useMemo(() => {
     if (!user) return false;
@@ -566,6 +592,9 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
     memberships,
     myMembership,
     membershipLoaded,
+    syncError,
+    retrySync,
+    applyClaimedMembership,
     isOwner,
     isAdminOrOwner,
     isCore,

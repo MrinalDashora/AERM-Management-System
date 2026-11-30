@@ -477,10 +477,14 @@ export const AdminTab: React.FC = () => {
               <div>
                 <label className="block text-xs font-semibold mb-1">Member ID</label>
                 <input
-                  className="aerm-input font-mono-aerm uppercase"
-                  placeholder="AERM-12"
+                  className="aerm-input font-mono-aerm"
+                  placeholder="Enter Member ID (e.g. AERM-12)"
                   value={slotId}
                   onChange={(e) => setSlotId(e.target.value)}
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  autoComplete="off"
+                  spellCheck={false}
                   required
                 />
               </div>

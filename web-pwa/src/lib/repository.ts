@@ -10,11 +10,14 @@ import {
   serverTimestamp,
   arrayUnion,
   runTransaction,
+  query,
+  where,
 } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import {
   WORKSPACE_ID,
   DESIGNATED_OWNER_EMAIL,
+  ROLE_LABELS,
   belongsToTeam,
   type AccountStatus,
   type AttendanceStatus,
@@ -108,55 +111,150 @@ export async function touchLastSeen(): Promise<void> {
   });
 }
 
+export async function findAssignedSlotsForUser(email: string, uid: string): Promise<MemberSlot[]> {
+  const database = requireDb();
+  const colRef = collection(database, 'workspaces', WORKSPACE_ID, 'memberSlots');
+  const results = new Map<string, MemberSlot>();
+  const cleanEmail = email.trim().toLowerCase();
+
+  if (cleanEmail) {
+    try {
+      const byEmail = await getDocs(query(colRef, where('assignedEmail', '==', cleanEmail)));
+      byEmail.docs.forEach((d) => {
+        const s = { id: d.id, ...d.data() } as MemberSlot;
+        if (!s.claimedByUid || s.claimedByUid === uid) {
+          results.set(s.id, s);
+        }
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+  if (uid) {
+    try {
+      const byUid = await getDocs(query(colRef, where('claimedByUid', '==', uid)));
+      byUid.docs.forEach((d) => {
+        const s = { id: d.id, ...d.data() } as MemberSlot;
+        results.set(s.id, s);
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+  return Array.from(results.values());
+}
+
 export async function claimMemberSlot(params: {
   rawMemberId: string;
   displayName: string;
   email: string;
-}): Promise<void> {
+}): Promise<WorkspaceMembership> {
   const uid = requireUid();
   const database = requireDb();
-  const normalized = params.rawMemberId.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
-  if (normalized.length < 2) throw new Error('Enter a valid Member ID (e.g. AERM-01).');
+  const trimmed = params.rawMemberId.trim();
+  const normalized = trimmed.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  if (normalized.length < 2) {
+    throw new Error('Enter a valid Member ID (at least 2 alphanumeric characters, e.g. AERM-01).');
+  }
 
-  const slotRef = doc(database, 'workspaces', WORKSPACE_ID, 'memberSlots', normalized);
-  const slotSnap = await getDoc(slotRef);
+  let slotRef = doc(database, 'workspaces', WORKSPACE_ID, 'memberSlots', normalized);
+  let slotSnap = await getDoc(slotRef);
+  if (!slotSnap.exists() && trimmed !== normalized && /^[A-Za-z0-9-]{2,40}$/.test(trimmed)) {
+    const exactRef = doc(database, 'workspaces', WORKSPACE_ID, 'memberSlots', trimmed);
+    const exactSnap = await getDoc(exactRef);
+    if (exactSnap.exists()) {
+      slotRef = exactRef;
+      slotSnap = exactSnap;
+    }
+  }
   if (!slotSnap.exists()) {
-    throw new Error(`Member ID "${normalized}" was not found. Ask your Admin for your invite ID.`);
+    throw new Error(
+      `Member ID "${trimmed}" was not found in AERM. Check the exact ID in Admin Console -> Invites, or sign in with the Google account already registered on Android.`
+    );
   }
-  const slot = slotSnap.data() as MemberSlot;
+  const slot = { id: slotSnap.id, ...slotSnap.data() } as MemberSlot;
   if (slot.claimedByUid && slot.claimedByUid !== uid) {
-    throw new Error('This Member ID has already been claimed by another account.');
+    throw new Error(`Member ID "${slot.memberIdDisplay || trimmed}" has already been claimed by another account.`);
   }
-  if (slot.assignedEmail && slot.assignedEmail.trim().toLowerCase() !== params.email.trim().toLowerCase()) {
-    throw new Error(`This Member ID is assigned to ${slot.assignedEmail}. Sign in with that Google account.`);
+  if (slot.role === 'owner') {
+    throw new Error(`Only ${DESIGNATED_OWNER_EMAIL} can hold the Owner role.`);
   }
+  const cleanEmail = params.email.trim().toLowerCase() || (slot.assignedEmail || '').trim().toLowerCase();
+  if (slot.assignedEmail && slot.assignedEmail.trim().toLowerCase() !== cleanEmail) {
+    throw new Error(`Member ID "${slot.memberIdDisplay}" is assigned to ${slot.assignedEmail}. Sign in with that Google account.`);
+  }
+  if (!slot.teamId) {
+    throw new Error('This invite slot is missing a team assignment. Ask your Admin to update the invite.');
+  }
+
+  const slotNormId = (slot.memberIdNormalized || slotSnap.id).trim();
+  const slotDisplayId = (slot.memberIdDisplay || slotNormId).trim().slice(0, 40);
+  const slotTeamName = (slot.teamName || slot.teamId).trim().slice(0, 80);
+  const finalDesignation =
+    (slot.designation || '').trim()
+      ? slot.designation.slice(0, 100)
+      : (ROLE_LABELS[slot.role] || 'Member').slice(0, 100);
+  const finalDisplayName =
+    params.displayName.trim().slice(0, 100) || cleanEmail.split('@')[0] || 'Member';
+  const teamRoles: Record<string, string> =
+    slot.role !== 'owner' && slot.role !== 'admin' && slot.role !== 'core' && slot.teamId !== 'executive'
+      ? { [slot.teamId]: slot.role }
+      : {};
+  const allowedViewerUids = Array.from(new Set([uid, ...(slot.workspaceAdminUids || [])])).slice(0, 200);
+
+  const memberRef = doc(database, 'workspaces', WORKSPACE_ID, 'memberships', uid);
+  const existingMember = await getDoc(memberRef).catch(() => null);
+  const createdAtValue =
+    existingMember?.exists() && existingMember.get('createdAt')
+      ? existingMember.get('createdAt')
+      : serverTimestamp();
 
   const batch = writeBatch(database);
   batch.update(slotRef, {
     claimedByUid: uid,
     updatedAt: serverTimestamp(),
   });
-  const memberRef = doc(database, 'workspaces', WORKSPACE_ID, 'memberships', uid);
   batch.set(memberRef, {
     uid,
     workspaceId: WORKSPACE_ID,
-    memberIdDisplay: slot.memberIdDisplay,
-    memberIdNormalized: slot.memberIdNormalized,
+    memberIdDisplay: slotDisplayId,
+    memberIdNormalized: slotNormId,
     teamId: slot.teamId,
-    teamName: slot.teamName,
+    teamName: slotTeamName,
     teamIds: [slot.teamId],
-    teamNames: [slot.teamName],
+    teamNames: [slotTeamName],
+    teamRoles,
     role: slot.role,
     isTechMember: Boolean(slot.isTechMember),
     accountStatus: 'active',
-    designation: slot.designation,
-    displayName: params.displayName.trim().slice(0, 100) || params.email.split('@')[0],
-    email: params.email.trim().toLowerCase(),
-    allowedViewerUids: Array.from(new Set([...(slot.workspaceAdminUids || []), uid])).slice(0, 200),
-    createdAt: serverTimestamp(),
+    designation: finalDesignation,
+    displayName: finalDisplayName,
+    email: cleanEmail.slice(0, 120),
+    allowedViewerUids,
+    createdAt: createdAtValue,
     updatedAt: serverTimestamp(),
   });
   await batch.commit();
+
+  return {
+    id: uid,
+    uid,
+    workspaceId: WORKSPACE_ID,
+    memberIdDisplay: slotDisplayId,
+    memberIdNormalized: slotNormId,
+    teamId: slot.teamId,
+    teamName: slotTeamName,
+    teamIds: [slot.teamId],
+    teamNames: [slotTeamName],
+    teamRoles,
+    role: slot.role,
+    isTechMember: Boolean(slot.isTechMember),
+    accountStatus: 'active',
+    designation: finalDesignation,
+    displayName: finalDisplayName,
+    email: cleanEmail.slice(0, 120),
+    allowedViewerUids,
+  };
 }
 
 export async function updateMyDisplayName(displayName: string): Promise<void> {

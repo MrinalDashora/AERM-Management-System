@@ -9,6 +9,7 @@ import {
 } from 'firebase/auth';
 import {
   getFirestore,
+  initializeFirestore,
   doc,
   getDoc,
   setDoc,
@@ -49,7 +50,16 @@ if (isFirebaseConfigured) {
   appInstance = initializeApp(firebaseConfig);
   authInstance = getAuth(appInstance);
   // CRITICAL: Connect to the exact named Firestore database shared with AERM Android
-  dbInstance = getFirestore(appInstance, FIRESTORE_DATABASE_ID);
+  // Auto-detect long polling prevents hangs behind AdBlockers, corporate proxies, or Safari ITP.
+  try {
+    dbInstance = initializeFirestore(
+      appInstance,
+      { experimentalAutoDetectLongPolling: true },
+      FIRESTORE_DATABASE_ID
+    );
+  } catch {
+    dbInstance = getFirestore(appInstance, FIRESTORE_DATABASE_ID);
+  }
 }
 
 export const firebaseApp = appInstance;

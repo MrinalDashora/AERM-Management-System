@@ -18,6 +18,7 @@ import {
   EmptyLoadingScreen,
   FirebaseConfigMissingScreen,
   GoogleSignInScreen,
+  SyncErrorScreen,
 } from './components/AuthScreens';
 import { IosInstallBanner, PriorityNoticeModal } from './components/PriorityNoticeModal';
 import { HomeTab, type NavTabId } from './tabs/HomeTab';
@@ -35,6 +36,7 @@ export const App: React.FC = () => {
     systemConfig,
     myMembership,
     membershipLoaded,
+    syncError,
     isOwner,
     isAdminOrOwner,
     isTech,
@@ -57,11 +59,43 @@ export const App: React.FC = () => {
     window.localStorage.setItem('aerm_theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
+  const toastNode = toast ? (
+    <div className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 w-full max-w-md">
+      <div
+        className={`rounded-2xl px-4 py-3 shadow-xl border flex items-center justify-between gap-3 text-xs font-semibold ${
+          toast.isError
+            ? 'bg-[var(--danger)] text-white border-[var(--danger)]'
+            : 'bg-[var(--ink)] text-[var(--bg-surface)] border-[var(--border)]'
+        }`}
+      >
+        <span>{toast.message}</span>
+        <button onClick={clearToast} aria-label="Dismiss notification" className="p-0.5 opacity-80 hover:opacity-100">
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+    </div>
+  ) : null;
+
   if (!firebaseReady) return <FirebaseConfigMissingScreen />;
   if (authLoading) return <EmptyLoadingScreen />;
   if (!user) return <GoogleSignInScreen />;
   if (!membershipLoaded) return <EmptyLoadingScreen />;
-  if (!myMembership && !isOwner) return <ClaimMemberIdScreen />;
+  if (syncError && !myMembership) {
+    return (
+      <>
+        <SyncErrorScreen error={syncError} />
+        {toastNode}
+      </>
+    );
+  }
+  if (!myMembership && !isOwner) {
+    return (
+      <>
+        <ClaimMemberIdScreen />
+        {toastNode}
+      </>
+    );
+  }
 
   const accountStatus = myMembership?.accountStatus || 'active';
   if (!isOwner && accountStatus === 'suspended') {
@@ -267,22 +301,7 @@ export const App: React.FC = () => {
       <PriorityNoticeModal />
 
       {/* Toast Banner */}
-      {toast && (
-        <div className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 w-full max-w-md">
-          <div
-            className={`rounded-2xl px-4 py-3 shadow-xl border flex items-center justify-between gap-3 text-xs font-semibold ${
-              toast.isError
-                ? 'bg-[var(--danger)] text-white border-[var(--danger)]'
-                : 'bg-[var(--ink)] text-[var(--bg-surface)] border-[var(--border)]'
-            }`}
-          >
-            <span>{toast.message}</span>
-            <button onClick={clearToast} aria-label="Dismiss notification" className="p-0.5 opacity-80 hover:opacity-100">
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
+      {toastNode}
     </div>
   );
 };
