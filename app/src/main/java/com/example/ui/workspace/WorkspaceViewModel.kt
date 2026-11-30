@@ -60,6 +60,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -252,35 +253,63 @@ class WorkspaceViewModel(
         isOwner || membership?.isAdminOrOwner() == true
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
+    // Stable subscription scope derived from membership/owner state so non-access fields
+    // (like lastSeenAt, updatedAt, displayName) NEVER tear down & re-read Firestore streams.
+    private val accessScopeKey: StateFlow<AccessScopeKey> = combine(
+        myMembership,
+        isGlobalOwner,
+        systemConfig
+    ) { membership, isOwner, sys ->
+        val effectiveOwner = isOwner || (currentUserId.isNotBlank() && sys?.ownerUid == currentUserId)
+        val role = if (effectiveOwner) MemberRole.OWNER else (membership?.roleEnum() ?: MemberRole.MEMBER)
+        AccessScopeKey(
+            hasMembership = membership != null,
+            isOwner = effectiveOwner,
+            role = role,
+            isAdminOrOwner = effectiveOwner || membership?.isAdminOrOwner() == true,
+            isCore = membership?.isCore() == true,
+            isTeamHead = membership?.isTeamHead() == true,
+            isSuspended = membership?.isSuspendedAccount() == true,
+            allTeamIds = membership?.allTeamIds().orEmpty().sorted(),
+            headTeamIds = membership?.headTeamIds().orEmpty().sorted(),
+            announcementTeams = membership?.announcementReadableTeamIds().orEmpty().sorted(),
+            taskManagingTeams = membership?.taskManagingTeamIds().orEmpty().sorted()
+        )
+    }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AccessScopeKey())
+
     val workspaceMeta: StateFlow<WorkspaceMeta?> = combine(
         _activeWorkspaceId,
-        myMembership,
-        isGlobalOwner
-    ) { ws, membership, isOwner ->
-        Triple(ws, membership, isOwner)
-    }.flatMapLatest { (ws, membership, isOwner) ->
-        if (membership == null && !isOwner) {
-            flowOf(null)
-        } else {
-            repository.observeWorkspaceMeta(ws.id)
-        }
+        accessScopeKey
+    ) { ws, scope ->
+        ws to (scope.hasMembership || scope.isOwner)
     }
+        .distinctUntilChanged()
+        .flatMapLatest { (ws, canRead) ->
+            if (!canRead) {
+                flowOf(null)
+            } else {
+                repository.observeWorkspaceMeta(ws.id)
+            }
+        }
         .catch { e -> Log.w(TAG, "WorkspaceMeta error", unwrapFirestore(e)) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val memberships: StateFlow<List<WorkspaceMembership>> = combine(
         _activeWorkspaceId,
-        myMembership,
-        isGlobalOwner
-    ) { ws, membership, isOwner ->
-        Triple(ws, membership, isOwner)
-    }.flatMapLatest { (ws, membership, isOwner) ->
-        if (membership == null && !isOwner) {
-            flowOf(emptyList())
-        } else {
-            repository.observeWorkspaceMemberships(ws.id, currentUserId)
-        }
+        accessScopeKey
+    ) { ws, scope ->
+        ws to (scope.hasMembership || scope.isOwner)
     }
+        .distinctUntilChanged()
+        .flatMapLatest { (ws, canRead) ->
+            if (!canRead) {
+                flowOf(emptyList())
+            } else {
+                repository.observeWorkspaceMemberships(ws.id, currentUserId)
+            }
+        }
         .catch { e -> Log.w(TAG, "Memberships error", unwrapFirestore(e)) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -303,129 +332,151 @@ class WorkspaceViewModel(
 
     val memberSlots: StateFlow<List<MemberSlot>> = combine(
         _activeWorkspaceId,
-        myMembership,
-        systemConfig
-    ) { ws, membership, sys ->
-        Triple(ws, membership, sys?.ownerUid == currentUserId)
-    }.flatMapLatest { (ws, membership, isOwner) ->
-        val canListSlots = isOwner || membership?.isAdminOrOwner() == true || membership?.isCore() == true
-        if (!canListSlots && membership == null) {
-            flowOf(emptyList())
-        } else {
-            repository.observeMemberSlots(ws.id, currentUserId, isAdminOrOwner = canListSlots)
-        }
+        accessScopeKey
+    ) { ws, scope ->
+        Triple(ws, scope.hasMembership, scope.isAdminOrOwner || scope.isCore)
     }
+        .distinctUntilChanged()
+        .flatMapLatest { (ws, hasMembership, canListSlots) ->
+            if (!canListSlots && !hasMembership) {
+                flowOf(emptyList())
+            } else {
+                repository.observeMemberSlots(ws.id, currentUserId, isAdminOrOwner = canListSlots)
+            }
+        }
         .catch { e -> Log.w(TAG, "MemberSlots error", unwrapFirestore(e)) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val tasksUiState: StateFlow<UiState<List<WorkspaceTask>>> = combine(
         _activeWorkspaceId,
-        myMembership,
-        systemConfig
-    ) { ws, membership, sys ->
-        Triple(ws, membership, sys?.ownerUid == currentUserId)
-    }.flatMapLatest { (ws, membership, isOwner) ->
-        if (membership == null && !isOwner) {
-            flowOf(UiState.Loading)
-        } else {
-            val isAdmin = isOwner || membership?.isAdminOrOwner() == true
-            repository.observeTasks(
-                workspaceId = ws.id,
-                viewerUid = currentUserId,
-                isAdminOrOwner = isAdmin,
-                teamIds = membership?.allTeamIds().orEmpty()
-            ).asUiState("tasks")
-        }
+        accessScopeKey
+    ) { ws, scope ->
+        ws to scope
     }
+        .distinctUntilChanged { old, new ->
+            old.first == new.first &&
+                old.second.hasMembership == new.second.hasMembership &&
+                old.second.isOwner == new.second.isOwner &&
+                old.second.isAdminOrOwner == new.second.isAdminOrOwner &&
+                old.second.allTeamIds == new.second.allTeamIds
+        }
+        .flatMapLatest { (ws, scope) ->
+            if (!scope.hasMembership && !scope.isOwner) {
+                flowOf(UiState.Loading)
+            } else {
+                repository.observeTasks(
+                    workspaceId = ws.id,
+                    viewerUid = currentUserId,
+                    isAdminOrOwner = scope.isAdminOrOwner,
+                    teamIds = scope.allTeamIds
+                ).asUiState("tasks")
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val feedUiState: StateFlow<UiState<List<FeedPost>>> = combine(
         _activeWorkspaceId,
-        myMembership,
-        systemConfig
-    ) { ws, membership, sys ->
-        Triple(ws, membership, sys?.ownerUid == currentUserId)
-    }.flatMapLatest { (ws, membership, isOwner) ->
-        if (membership == null && !isOwner) {
-            flowOf(UiState.Loading)
-        } else {
-            repository.observeFeedPosts(ws.id, currentUserId).asUiState("activity feed")
-        }
+        accessScopeKey
+    ) { ws, scope ->
+        ws to (scope.hasMembership || scope.isOwner)
     }
+        .distinctUntilChanged()
+        .flatMapLatest { (ws, canRead) ->
+            if (!canRead) {
+                flowOf(UiState.Loading)
+            } else {
+                repository.observeFeedPosts(ws.id, currentUserId).asUiState("activity feed")
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val meetingsUiState: StateFlow<UiState<List<WorkspaceMeeting>>> = combine(
         _activeWorkspaceId,
-        myMembership,
-        systemConfig
-    ) { ws, membership, sys ->
-        Triple(ws, membership, sys?.ownerUid == currentUserId)
-    }.flatMapLatest { (ws, membership, isOwner) ->
-        if (membership == null && !isOwner) {
-            flowOf(UiState.Loading)
-        } else {
-            val isAdmin = isOwner || membership?.isAdminOrOwner() == true
-            repository.observeMeetings(
-                workspaceId = ws.id,
-                viewerUid = currentUserId,
-                isAdminOrOwner = isAdmin,
-                teamIds = membership?.allTeamIds().orEmpty()
-            ).asUiState("meetings")
-        }
+        accessScopeKey
+    ) { ws, scope ->
+        ws to scope
     }
+        .distinctUntilChanged { old, new ->
+            old.first == new.first &&
+                old.second.hasMembership == new.second.hasMembership &&
+                old.second.isOwner == new.second.isOwner &&
+                old.second.isAdminOrOwner == new.second.isAdminOrOwner &&
+                old.second.allTeamIds == new.second.allTeamIds
+        }
+        .flatMapLatest { (ws, scope) ->
+            if (!scope.hasMembership && !scope.isOwner) {
+                flowOf(UiState.Loading)
+            } else {
+                repository.observeMeetings(
+                    workspaceId = ws.id,
+                    viewerUid = currentUserId,
+                    isAdminOrOwner = scope.isAdminOrOwner,
+                    teamIds = scope.allTeamIds
+                ).asUiState("meetings")
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val meetingRequests: StateFlow<List<MeetingRequest>> = combine(
         _activeWorkspaceId,
-        myMembership,
-        isGlobalOwner
-    ) { ws, membership, isOwner ->
-        Triple(ws, membership, isOwner)
-    }.flatMapLatest { (ws, membership, isOwner) ->
-        if (membership == null && !isOwner) {
-            flowOf(emptyList())
-        } else {
-            val role = if (isOwner) MemberRole.OWNER else (membership?.roleEnum() ?: MemberRole.MEMBER)
-            val scopedHeadTeams = if (isOwner || membership?.isAdminOrOwner() == true) {
-                membership?.allTeamIds().orEmpty()
-            } else {
-                membership?.headTeamIds().orEmpty()
-            }
-            repository.observeMeetingRequests(
-                workspaceId = ws.id,
-                viewerUid = currentUserId,
-                role = role,
-                teamIds = scopedHeadTeams
-            )
-        }
+        accessScopeKey
+    ) { ws, scope ->
+        ws to scope
     }
+        .distinctUntilChanged { old, new ->
+            old.first == new.first &&
+                old.second.hasMembership == new.second.hasMembership &&
+                old.second.isOwner == new.second.isOwner &&
+                old.second.isAdminOrOwner == new.second.isAdminOrOwner &&
+                old.second.role == new.second.role &&
+                old.second.allTeamIds == new.second.allTeamIds &&
+                old.second.headTeamIds == new.second.headTeamIds
+        }
+        .flatMapLatest { (ws, scope) ->
+            if (!scope.hasMembership && !scope.isOwner) {
+                flowOf(emptyList())
+            } else {
+                val scopedHeadTeams = if (scope.isAdminOrOwner) scope.allTeamIds else scope.headTeamIds
+                repository.observeMeetingRequests(
+                    workspaceId = ws.id,
+                    viewerUid = currentUserId,
+                    role = scope.role,
+                    teamIds = scopedHeadTeams
+                )
+            }
+        }
         .catch { e -> Log.w(TAG, "MeetingRequests error", unwrapFirestore(e)) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val announcementsUiState: StateFlow<UiState<List<WorkspaceAnnouncement>>> = combine(
         _activeWorkspaceId,
-        myMembership,
-        isGlobalOwner
-    ) { ws, membership, isOwner ->
-        Triple(ws, membership, isOwner)
-    }.flatMapLatest { (ws, membership, isOwner) ->
-        if (membership == null && !isOwner) {
-            flowOf(UiState.Loading)
-        } else {
-            val role = if (isOwner) MemberRole.OWNER else (membership?.roleEnum() ?: MemberRole.MEMBER)
-            val scopedTeams = if (isOwner || membership?.isAdminOrOwner() == true || membership?.isCore() == true) {
-                membership?.allTeamIds().orEmpty()
-            } else {
-                membership?.announcementReadableTeamIds().orEmpty()
-            }
-            repository.observeAnnouncements(
-                workspaceId = ws.id,
-                viewerUid = currentUserId,
-                role = role,
-                teamIds = scopedTeams
-            ).asUiState("announcements")
-        }
+        accessScopeKey
+    ) { ws, scope ->
+        ws to scope
     }
+        .distinctUntilChanged { old, new ->
+            old.first == new.first &&
+                old.second.hasMembership == new.second.hasMembership &&
+                old.second.isOwner == new.second.isOwner &&
+                old.second.isAdminOrOwner == new.second.isAdminOrOwner &&
+                old.second.isCore == new.second.isCore &&
+                old.second.role == new.second.role &&
+                old.second.allTeamIds == new.second.allTeamIds &&
+                old.second.announcementTeams == new.second.announcementTeams
+        }
+        .flatMapLatest { (ws, scope) ->
+            if (!scope.hasMembership && !scope.isOwner) {
+                flowOf(UiState.Loading)
+            } else {
+                val scopedTeams = if (scope.isAdminOrOwner || scope.isCore) scope.allTeamIds else scope.announcementTeams
+                repository.observeAnnouncements(
+                    workspaceId = ws.id,
+                    viewerUid = currentUserId,
+                    role = scope.role,
+                    teamIds = scopedTeams
+                ).asUiState("announcements")
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.Eagerly, UiState.Loading)
 
     val unseenPriorityNotices: StateFlow<List<WorkspaceAnnouncement>> = combine(
@@ -447,64 +498,71 @@ class WorkspaceViewModel(
 
     val attendanceUiState: StateFlow<UiState<List<AttendanceRecord>>> = combine(
         _activeWorkspaceId,
-        myMembership,
-        isGlobalOwner
-    ) { ws, membership, isOwner ->
-        Triple(ws, membership, isOwner)
-    }.flatMapLatest { (ws, membership, isOwner) ->
-        if (membership == null && !isOwner) {
-            flowOf(UiState.Loading)
-        } else {
-            val role = if (isOwner) MemberRole.OWNER else (membership?.roleEnum() ?: MemberRole.MEMBER)
-            val scopedTeams = if (isOwner || membership?.isAdminOrOwner() == true || membership?.isCore() == true) {
-                membership?.allTeamIds().orEmpty()
-            } else {
-                membership?.taskManagingTeamIds().orEmpty()
-            }
-            repository.observeAttendance(
-                workspaceId = ws.id,
-                viewerUid = currentUserId,
-                role = role,
-                teamIds = scopedTeams
-            ).asUiState("attendance")
-        }
+        accessScopeKey
+    ) { ws, scope ->
+        ws to scope
     }
+        .distinctUntilChanged { old, new ->
+            old.first == new.first &&
+                old.second.hasMembership == new.second.hasMembership &&
+                old.second.isOwner == new.second.isOwner &&
+                old.second.isAdminOrOwner == new.second.isAdminOrOwner &&
+                old.second.isCore == new.second.isCore &&
+                old.second.role == new.second.role &&
+                old.second.allTeamIds == new.second.allTeamIds &&
+                old.second.taskManagingTeams == new.second.taskManagingTeams
+        }
+        .flatMapLatest { (ws, scope) ->
+            if (!scope.hasMembership && !scope.isOwner) {
+                flowOf(UiState.Loading)
+            } else {
+                val scopedTeams = if (scope.isAdminOrOwner || scope.isCore) scope.allTeamIds else scope.taskManagingTeams
+                repository.observeAttendance(
+                    workspaceId = ws.id,
+                    viewerUid = currentUserId,
+                    role = scope.role,
+                    teamIds = scopedTeams
+                ).asUiState("attendance")
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val leaveRequestsUiState: StateFlow<UiState<List<LeaveRequest>>> = combine(
         _activeWorkspaceId,
-        myMembership,
+        accessScopeKey,
         isAdminOrOwner,
         _leaveRefreshTrigger
-    ) { ws, membership, adminOrOwner, refreshTick ->
-        QuadrupleLeaveKey(ws, membership, adminOrOwner, refreshTick)
-    }.flatMapLatest { (ws, membership, adminOrOwner, _) ->
-        if (membership == null && !adminOrOwner) {
-            flowOf(UiState.Loading)
-        } else {
-            combine(
-                repository.observeLeaveRequests(
-                    workspaceId = ws.id,
-                    viewerUid = currentUserId,
-                    isAdminOrOwner = adminOrOwner
-                ).asUiState("leaveRequests"),
-                _directlyFetchedLeave
-            ) { state, directLeave ->
-                if (directLeave != null && state is UiState.Success && state.data.none { it.id == directLeave.id }) {
-                    val merged = (listOf(directLeave) + state.data)
-                        .distinctBy { it.id }
-                        .sortedWith(
-                            compareBy<LeaveRequest> { if (it.statusEnum() == LeaveRequestStatus.PENDING) 0 else 1 }
-                                .thenByDescending { it.startDateKey }
-                                .thenByDescending { it.createdAt ?: com.google.firebase.Timestamp(0, 0) }
-                        )
-                    UiState.Success(merged)
-                } else {
-                    state
+    ) { ws, scope, adminOrOwner, refreshTick ->
+        QuadrupleLeaveKey(ws, scope.hasMembership, adminOrOwner, refreshTick)
+    }
+        .distinctUntilChanged()
+        .flatMapLatest { (ws, hasMembership, adminOrOwner, _) ->
+            if (!hasMembership && !adminOrOwner) {
+                flowOf(UiState.Loading)
+            } else {
+                combine(
+                    repository.observeLeaveRequests(
+                        workspaceId = ws.id,
+                        viewerUid = currentUserId,
+                        isAdminOrOwner = adminOrOwner
+                    ).asUiState("leaveRequests"),
+                    _directlyFetchedLeave
+                ) { state, directLeave ->
+                    if (directLeave != null && state is UiState.Success && state.data.none { it.id == directLeave.id }) {
+                        val merged = (listOf(directLeave) + state.data)
+                            .distinctBy { it.id }
+                            .sortedWith(
+                                compareBy<LeaveRequest> { if (it.statusEnum() == LeaveRequestStatus.PENDING) 0 else 1 }
+                                    .thenByDescending { it.startDateKey }
+                                    .thenByDescending { it.createdAt ?: com.google.firebase.Timestamp(0, 0) }
+                            )
+                        UiState.Success(merged)
+                    } else {
+                        state
+                    }
                 }
             }
         }
-    }
         .stateIn(viewModelScope, SharingStarted.Eagerly, UiState.Loading)
 
     val approvedLeaveRequests: StateFlow<List<LeaveRequest>> = leaveRequestsUiState
@@ -536,35 +594,35 @@ class WorkspaceViewModel(
 
     val departmentInfos: StateFlow<List<DepartmentInfo>> = combine(
         _activeWorkspaceId,
-        myMembership,
-        isGlobalOwner
-    ) { ws, membership, isOwner ->
-        Triple(ws, membership, isOwner)
-    }.flatMapLatest { (ws, membership, isOwner) ->
-        if (membership == null && !isOwner) {
-            flowOf(emptyList())
-        } else {
-            repository.observeDepartmentInfos(ws.id, currentUserId)
-        }
+        accessScopeKey
+    ) { ws, scope ->
+        ws to (scope.hasMembership || scope.isOwner)
     }
+        .distinctUntilChanged()
+        .flatMapLatest { (ws, canRead) ->
+            if (!canRead) {
+                flowOf(emptyList())
+            } else {
+                repository.observeDepartmentInfos(ws.id, currentUserId)
+            }
+        }
         .catch { e -> Log.w(TAG, "DepartmentInfos error", unwrapFirestore(e)) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val memberJoinRequests: StateFlow<List<MemberJoinRequest>> = combine(
         _activeWorkspaceId,
-        myMembership,
-        isGlobalOwner
-    ) { ws, membership, isOwner ->
-        Triple(ws, membership, isOwner)
-    }.flatMapLatest { (ws, membership, isOwner) ->
-        val isAdmin = isOwner || membership?.isAdminOrOwner() == true
-        val canSeeRequests = isAdmin || membership?.isTeamHead() == true
-        if (!canSeeRequests) {
-            flowOf(emptyList())
-        } else {
-            repository.observeMemberJoinRequests(ws.id, currentUserId, isAdmin)
-        }
+        accessScopeKey
+    ) { ws, scope ->
+        Triple(ws, scope.isAdminOrOwner, scope.isAdminOrOwner || scope.isTeamHead)
     }
+        .distinctUntilChanged()
+        .flatMapLatest { (ws, isAdmin, canSeeRequests) ->
+            if (!canSeeRequests) {
+                flowOf(emptyList())
+            } else {
+                repository.observeMemberJoinRequests(ws.id, currentUserId, isAdmin)
+            }
+        }
         .catch { e -> Log.w(TAG, "MemberJoinRequests error", unwrapFirestore(e)) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -607,15 +665,18 @@ class WorkspaceViewModel(
         if (appContext != null) {
             AermNotificationManager.ensureChannels(appContext)
             viewModelScope.launch {
-                combine(myMembership, isGlobalOwner) { m, owner -> m to owner }.collect { (membership, isOwner) ->
-                    if (membership?.isSuspendedAccount() == true && !isOwner) {
-                        AermNotificationManager.cancelAllBackgroundWork(appContext)
-                        AermFirebaseMessagingService.unregisterCurrentFcmToken(appContext)
-                    } else if (membership != null || isOwner) {
-                        AermNotificationManager.ensureBackgroundNotificationSync(appContext)
-                        AermFirebaseMessagingService.syncCurrentFcmToken(appContext)
+                accessScopeKey
+                    .map { Triple(it.hasMembership, it.isOwner, it.isSuspended) }
+                    .distinctUntilChanged()
+                    .collect { (hasMembership, isOwner, isSuspended) ->
+                        if (isSuspended && !isOwner) {
+                            AermNotificationManager.cancelAllBackgroundWork(appContext)
+                            AermFirebaseMessagingService.unregisterCurrentFcmToken(appContext)
+                        } else if (hasMembership || isOwner) {
+                            AermNotificationManager.ensureBackgroundNotificationSync(appContext)
+                            AermFirebaseMessagingService.syncCurrentFcmToken(appContext)
+                        }
                     }
-                }
             }
             // Keep 24h & 12h task deadline WorkManager reminders synced (Owner receives ALL org task deadlines)
             viewModelScope.launch {
@@ -727,7 +788,7 @@ class WorkspaceViewModel(
         val membership = myMembership.value ?: return
         if (!membership.isActiveAccount()) return
         val now = System.currentTimeMillis()
-        if (!force && now - lastSeenTouchEpochMs < 120_000L) return
+        if (!force && now - lastSeenTouchEpochMs < 600_000L) return
         lastSeenTouchEpochMs = now
         val ws = _activeWorkspaceId.value
         viewModelScope.launch {
@@ -3583,9 +3644,23 @@ class WorkspaceViewModel(
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()
 
+    private data class AccessScopeKey(
+        val hasMembership: Boolean = false,
+        val isOwner: Boolean = false,
+        val role: MemberRole = MemberRole.MEMBER,
+        val isAdminOrOwner: Boolean = false,
+        val isCore: Boolean = false,
+        val isTeamHead: Boolean = false,
+        val isSuspended: Boolean = false,
+        val allTeamIds: List<String> = emptyList(),
+        val headTeamIds: List<String> = emptyList(),
+        val announcementTeams: List<String> = emptyList(),
+        val taskManagingTeams: List<String> = emptyList()
+    )
+
     private data class QuadrupleLeaveKey(
         val ws: WorkspaceId,
-        val membership: WorkspaceMembership?,
+        val hasMembership: Boolean,
         val isAdminOrOwner: Boolean,
         val refreshTick: Int
     )

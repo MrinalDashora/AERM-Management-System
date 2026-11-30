@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useMemo, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { collection, doc, getDocFromServer, onSnapshot, query, where } from 'firebase/firestore';
 import {
@@ -178,7 +178,13 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
       })
       .catch(async (err: unknown) => {
         if (cancelled) return;
+        const code = (err as { code?: string })?.code || '';
         const rawMsg = err instanceof Error ? err.message : 'Could not reach AERM Firestore database.';
+        if (code === 'resource-exhausted' || rawMsg.toLowerCase().includes('quota exceeded')) {
+          setSyncError('[resource-exhausted] Daily Firebase Firestore quota exceeded.');
+          setMembershipLoaded(true);
+          return;
+        }
         const diag = await diagnoseFirestoreConnectivity().catch(() => null);
         if (cancelled) return;
         setSyncError(diag || rawMsg);
@@ -197,6 +203,13 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
         },
         async (err) => {
           console.error('[AERM] membership listener error:', err);
+          if (err.code === 'resource-exhausted' || (err.message || '').toLowerCase().includes('quota exceeded')) {
+            if (!cancelled) {
+              setSyncError('[resource-exhausted] Daily Firebase Firestore quota exceeded.');
+              setMembershipLoaded(true);
+            }
+            return;
+          }
           const diag = await diagnoseFirestoreConnectivity().catch(() => null);
           if (cancelled) return;
           setSyncError(
@@ -238,31 +251,48 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const accountStatus = myMembership?.accountStatus || 'active';
   const canAccessWorkspace = Boolean(user && (isOwner || (myMembership && accountStatus === 'active')));
 
-  // 3. Last Seen heartbeat & Suspended push cleanup
+  // Stable primitive keys derived from myMembership so lastSeenAt/displayName changes
+  // NEVER re-trigger touchLastSeen() or tear down/re-subscribe all Firestore listeners.
+  const currentUid = user?.uid || '';
+  const membershipUid = myMembership?.uid || '';
+  const membershipRole = myMembership?.role || '';
+  const membershipTeamsKey = useMemo(
+    () => memberTeamIds(myMembership).filter((t) => t && t !== 'executive').sort().join(','),
+    [myMembership]
+  );
+  const lastSeenSentAtRef = useRef<number>(0);
+
+  // 3. Last Seen heartbeat & Suspended push cleanup (strictly throttled to once per 10 min)
   useEffect(() => {
-    if (!user || !myMembership) return;
+    if (!currentUid || !membershipUid) return;
     if (!isOwner && accountStatus === 'suspended') {
-      void unregisterWebPushToken(user.uid);
+      void unregisterWebPushToken(currentUid);
       return;
     }
     if (accountStatus === 'active') {
-      void touchLastSeen().catch(() => {});
+      const sendHeartbeatIfDue = () => {
+        const now = Date.now();
+        if (now - lastSeenSentAtRef.current < 600_000) return;
+        lastSeenSentAtRef.current = now;
+        void touchLastSeen().catch(() => {});
+      };
+      sendHeartbeatIfDue();
       const interval = setInterval(() => {
         if (document.visibilityState === 'visible') {
-          void touchLastSeen().catch(() => {});
+          sendHeartbeatIfDue();
         }
-      }, 150_000);
+      }, 600_000);
       return () => clearInterval(interval);
     }
-  }, [user, myMembership, isOwner, accountStatus]);
+  }, [currentUid, membershipUid, isOwner, accountStatus]);
 
   // 4. Real-time workspace subscriptions aligned 1:1 with firestore.rules list predicates
   useEffect(() => {
-    if (!user || !db || !canAccessWorkspace) return;
+    if (!currentUid || !db || !canAccessWorkspace) return;
     const firestore = db;
     const unsubs: Array<() => void> = [];
-    const uid = user.uid;
-    const myTeams = memberTeamIds(myMembership).filter((t) => t && t !== 'executive');
+    const uid = currentUid;
+    const myTeams = membershipTeamsKey ? membershipTeamsKey.split(',') : [];
 
     // Workspace meta
     unsubs.push(
@@ -407,14 +437,14 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
           (err) => console.error('[AERM] meetingRequests listener error:', err)
         )
       );
-    } else if (myMembership?.role === 'team_head' || myMembership?.role === 'leader') {
+    } else if (membershipRole === 'team_head' || membershipRole === 'leader') {
       const reqBuckets = new Map<string, MeetingRequest[]>();
       const flushReqs = () => {
         const merged = Array.from(new Map(Array.from(reqBuckets.values()).flat().map((r) => [r.id, r])).values());
         merged.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
         setMeetingRequests(merged);
       };
-      if (myMembership.role === 'team_head' && myTeams.length > 0) {
+      if (membershipRole === 'team_head' && myTeams.length > 0) {
         myTeams.forEach((tid) => {
           unsubs.push(
             onSnapshot(
@@ -471,7 +501,7 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
           (err) => console.error('[AERM] individual announcements listener error:', err)
         )
       );
-      if (myMembership?.role !== 'leader') {
+      if (membershipRole !== 'leader') {
         unsubs.push(
           onSnapshot(
             query(collection(firestore, 'workspaces', WORKSPACE_ID, 'announcements'), where('targetTeamId', '==', 'all')),
@@ -521,7 +551,7 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
           (err) => console.error('[AERM] attendance listener error:', err)
         )
       );
-    } else if ((myMembership?.role === 'team_head' || myMembership?.role === 'leader') && myTeams.length > 0) {
+    } else if ((membershipRole === 'team_head' || membershipRole === 'leader') && myTeams.length > 0) {
       const attBuckets = new Map<string, AttendanceRecord[]>();
       const flushAttendance = () => {
         const merged = Array.from(new Map(Array.from(attBuckets.values()).flat().map((r) => [r.id, r])).values());
@@ -628,7 +658,7 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     return () => unsubs.forEach((u) => u());
-  }, [user, canAccessWorkspace, isAdminOrOwner, isCore, myMembership, syncEpoch]);
+  }, [currentUid, canAccessWorkspace, isAdminOrOwner, isCore, membershipRole, membershipTeamsKey, syncEpoch]);
 
   const teams = useMemo<TeamDescriptor[]>(() => {
     if (!workspaceMeta) return [];

@@ -227,6 +227,9 @@ export const ClaimMemberIdScreen: React.FC = () => {
 
 export const SyncErrorScreen: React.FC<{ error: string }> = ({ error }) => {
   const { user, retrySync } = useAerm();
+  const isQuotaError =
+    error.toLowerCase().includes('resource-exhausted') || error.toLowerCase().includes('quota exceeded');
+
   return (
     <div className="min-h-screen flex items-center justify-center p-6 safe-top safe-bottom">
       <div className="aerm-card max-w-md w-full p-6 space-y-4">
@@ -235,7 +238,9 @@ export const SyncErrorScreen: React.FC<{ error: string }> = ({ error }) => {
             <AlertCircle className="w-5 h-5" />
           </div>
           <div className="min-w-0">
-            <h2 className="text-lg font-bold">Could Not Sync Workspace</h2>
+            <h2 className="text-lg font-bold">
+              {isQuotaError ? 'Daily Database Quota Reached' : 'Could Not Sync Workspace'}
+            </h2>
             <p className="text-xs text-[var(--ink-secondary)] truncate">{user?.email}</p>
           </div>
         </div>
@@ -243,7 +248,9 @@ export const SyncErrorScreen: React.FC<{ error: string }> = ({ error }) => {
           {error}
         </div>
         <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
-          If you are using an Ad Blocker (like Adblock Plus), pause it for this site and tap Retry Sync. Also verify your Vercel Firebase environment variables match the AERM project.
+          {isQuotaError
+            ? 'Your Firebase Spark (free) daily read/write quota is exhausted. It resets automatically at 12:30 PM IST (Midnight Pacific Time), or you can upgrade the project to the Firebase Blaze plan in Firebase Console for immediate access.'
+            : 'If you are using an Ad Blocker (like Adblock Plus), pause it for this site and tap Retry Sync. Also verify your Vercel Firebase environment variables match the AERM project.'}
         </p>
         <div className="grid grid-cols-2 gap-2">
           <button onClick={retrySync} className="aerm-btn-primary w-full text-xs">
