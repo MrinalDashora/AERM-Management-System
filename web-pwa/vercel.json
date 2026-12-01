@@ -21,6 +21,6 @@
   ],
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/$1" },
-    { "source": "/((?!api/|assets/|firebase-messaging-sw\\.js|manifest\\.webmanifest|icon\\.svg).*)", "destination": "/index.html" }
+    { "source": "/((?!api/|assets/|firebase-messaging-sw\\.js|manifest\\.webmanifest|.*\\.(?:png|svg|ico|webp|jpg|jpeg)$).*)", "destination": "/index.html" }
   ]
 }

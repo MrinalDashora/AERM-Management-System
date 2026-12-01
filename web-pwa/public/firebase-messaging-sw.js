@@ -19,7 +19,10 @@ self.addEventListener('push', (event) => {
   const notif = payload.notification || {};
   const title = data.title || notif.title || 'AERM Update';
   const body = data.body || notif.body || 'You have a new workspace update.';
-  const tag = data.notificationId || data.referenceId || 'aerm-alert';
+  const type = data.type || 'system';
+  const referenceId = data.referenceId || '';
+  const tag = data.notificationId || referenceId || 'aerm-alert';
+  const deepUrl = `/?notifType=${encodeURIComponent(type)}&ref=${encodeURIComponent(referenceId)}`;
 
   event.waitUntil(
     self.registration.showNotification(title, {
@@ -28,10 +31,12 @@ self.addEventListener('push', (event) => {
       badge: '/icon-192.png',
       tag,
       renotify: true,
+      requireInteraction: type === 'notice',
+      vibrate: [200, 100, 200],
       data: {
-        url: '/',
-        type: data.type || 'system',
-        referenceId: data.referenceId || '',
+        url: deepUrl,
+        type,
+        referenceId,
       },
     })
   );
@@ -39,18 +44,33 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+  const payloadData = (event.notification && event.notification.data) || {};
+  const notifType = payloadData.type || 'system';
+  const referenceId = payloadData.referenceId || '';
+  const targetUrl =
+    payloadData.url ||
+    `/?notifType=${encodeURIComponent(notifType)}&ref=${encodeURIComponent(referenceId)}`;
+
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
       for (const client of clients) {
         if ('focus' in client) {
-          client.focus();
-          return;
+          try {
+            client.postMessage({
+              type: 'AERM_NAVIGATE',
+              notifType,
+              referenceId,
+            });
+          } catch {
+            // Ignore postMessage errors
+          }
+          return client.focus();
         }
       }
       if (self.clients.openWindow) {
         return self.clients.openWindow(targetUrl);
       }
+      return undefined;
     })
   );
 });

@@ -10,6 +10,9 @@ import {
 import {
   getFirestore,
   initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  memoryLocalCache,
   enableNetwork,
   doc,
   getDoc,
@@ -76,16 +79,35 @@ if (isFirebaseConfigured) {
   appInstance = initializeApp(firebaseConfig);
   authInstance = getAuth(appInstance);
   // CRITICAL: Connect to the exact named Firestore database shared with AERM Android.
-  // Force HTTP long-polling so Adblock Plus (ABP), Safari ITP, proxies, and QUIC firewalls
-  // cannot stall Firestore WebChannel into "Failed to get document because the client is offline."
+  // 1) Enable persistent IndexedDB cache so page reloads reuse cached docs instead of
+  //    re-reading every collection from Firestore (massive Spark quota savings).
+  // 2) Auto-detect long-polling: uses fast low-latency WebChannel by default (preventing
+  //    browser console delays & timeouts) and automatically falls back to HTTP long-polling
+  //    only when corporate proxies, Safari ITP, or ad-blockers interfere.
   try {
     dbInstance = initializeFirestore(
       appInstance,
-      { experimentalForceLongPolling: true },
+      {
+        experimentalAutoDetectLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
       FIRESTORE_DATABASE_ID
     );
   } catch {
-    dbInstance = getFirestore(appInstance, FIRESTORE_DATABASE_ID);
+    try {
+      dbInstance = initializeFirestore(
+        appInstance,
+        {
+          experimentalAutoDetectLongPolling: true,
+          localCache: memoryLocalCache(),
+        },
+        FIRESTORE_DATABASE_ID
+      );
+    } catch {
+      dbInstance = getFirestore(appInstance, FIRESTORE_DATABASE_ID);
+    }
   }
   if (dbInstance) {
     enableNetwork(dbInstance).catch(() => {});
@@ -98,8 +120,7 @@ export const db = dbInstance;
 
 /**
  * Runs a direct authenticated REST probe against Cloud Firestore to explain
- * why the Web SDK reported "client is offline" (AdBlocker, wrong project/db ID,
- * API key restriction, or App Check).
+ * why the Web SDK reported "client is offline" or timed out.
  */
 export async function diagnoseFirestoreConnectivity(): Promise<string | null> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -119,7 +140,6 @@ export async function diagnoseFirestoreConnectivity(): Promise<string | null> {
       },
     });
     if (res.ok || res.status === 404) {
-      // Server IS reachable over HTTPS; browser extension or proxy is likely interfering with SDK transport
       return null;
     }
     const bodyText = await res.text().catch(() => '');
@@ -128,11 +148,14 @@ export async function diagnoseFirestoreConnectivity(): Promise<string | null> {
       const parsed = JSON.parse(bodyText) as { error?: { message?: string; status?: string } };
       googleMsg = parsed?.error?.message || parsed?.error?.status || '';
     } catch {
-      googleMsg = bodyText.slice(0, 180);
+      googleMsg = bodyText.slice(0, 120);
     }
-    return `Firestore server returned HTTP ${res.status} (${googleMsg || 'Access blocked'}) for project "${firebaseConfig.projectId}" / db "${FIRESTORE_DATABASE_ID}".`;
+    if (res.status === 429 || /quota|resource_exhausted/i.test(googleMsg)) {
+      return '[resource-exhausted] Daily database quota exceeded.';
+    }
+    return `Could not connect to AERM server (HTTP ${res.status}). Pause any Ad Blocker or VPN and tap Retry Sync.`;
   } catch {
-    return 'Browser extension (like Adblock Plus / ABP) or network firewall is blocking firestore.googleapis.com. Pause Adblock Plus for this site or test in Incognito, then tap Retry Sync.';
+    return 'A browser extension (like Adblock Plus) or network firewall is blocking AERM sync. Pause Ad Blocker for this site and tap Retry Sync.';
   }
 }
 
@@ -185,65 +208,108 @@ async function sha256Prefix(input: string): Promise<string> {
 
 const LOCAL_TOKEN_DOC_KEY = 'aerm_web_push_doc_id';
 
-export async function registerWebPushToken(uid: string): Promise<{ enabled: boolean; reason?: string }> {
+let foregroundMessageBound = false;
+
+export async function registerWebPushToken(
+  uid: string,
+  options?: { silent?: boolean }
+): Promise<{ enabled: boolean; reason?: string }> {
   if (!firebaseApp || !db) return { enabled: false, reason: 'Firebase not configured' };
   const vapidKey = cleanToken(import.meta.env.VITE_FIREBASE_VAPID_KEY as string | undefined);
   if (!vapidKey) {
-    return { enabled: false, reason: 'Add VITE_FIREBASE_VAPID_KEY in Vercel to enable Web Push.' };
+    return {
+      enabled: false,
+      reason: 'Push key (VITE_FIREBASE_VAPID_KEY) is not set yet in Vercel Environment Variables.',
+    };
   }
   if (typeof window === 'undefined' || !('Notification' in window) || !('serviceWorker' in navigator)) {
-    return { enabled: false, reason: 'Push notifications require iOS 16.4+ Home Screen PWA or a modern browser.' };
+    return {
+      enabled: false,
+      reason: 'Lock-screen push requires iOS 16.4+ Home Screen PWA or a modern desktop/Android browser.',
+    };
   }
   if (isIosDevice() && !isStandalonePwa()) {
-    return { enabled: false, reason: 'Tap Share -> Add to Home Screen on iPhone first to enable Lock Screen alerts.' };
+    return {
+      enabled: false,
+      reason: 'Tap Share -> Add to Home Screen on iPhone first to enable Lock Screen alerts.',
+    };
   }
   const supported = await isSupported().catch(() => false);
   if (!supported) {
     return { enabled: false, reason: 'Web Push is not supported in this browser context.' };
   }
 
-  const permission = Notification.permission === 'granted'
-    ? 'granted'
-    : await Notification.requestPermission();
+  let permission: NotificationPermission = Notification.permission;
   if (permission !== 'granted') {
-    return { enabled: false, reason: 'Notification permission was denied.' };
-  }
-
-  const swReg = await navigator.serviceWorker.register('/firebase-messaging-sw.js', { scope: '/' });
-  await navigator.serviceWorker.ready;
-
-  const messaging: Messaging = getMessaging(firebaseApp);
-  const token = await getToken(messaging, {
-    vapidKey,
-    serviceWorkerRegistration: swReg,
-  });
-  if (!token || token.length < 16) {
-    return { enabled: false, reason: 'Could not obtain Web Push token.' };
-  }
-
-  const prefix = isIosDevice() ? 'ios' : 'web';
-  const docId = `${prefix}_${await sha256Prefix(token)}`;
-  const ref = doc(db, 'users', uid, 'pushTokens', docId);
-  const existing = await getDoc(ref);
-  await setDoc(ref, {
-    uid,
-    token,
-    platform: isIosDevice() ? 'web_ios' : 'web',
-    deviceLabel: isIosDevice() ? 'iPhone / iPad PWA' : 'Web Browser PWA',
-    createdAt: existing.exists() && existing.get('createdAt') ? existing.get('createdAt') : serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-  localStorage.setItem(LOCAL_TOKEN_DOC_KEY, docId);
-
-  onMessage(messaging, (payload) => {
-    const title = payload.data?.title || payload.notification?.title || 'AERM Alert';
-    const body = payload.data?.body || payload.notification?.body || '';
-    if (Notification.permission === 'granted' && body) {
-      swReg.showNotification(title, { body, icon: '/icon-192.png' }).catch(() => {});
+    if (options?.silent) {
+      return { enabled: false, reason: 'Notification permission not granted yet.' };
     }
-  });
+    permission = await Notification.requestPermission();
+  }
+  if (permission !== 'granted') {
+    return { enabled: false, reason: 'Notification permission was denied in browser settings.' };
+  }
 
-  return { enabled: true };
+  try {
+    const swReg = await navigator.serviceWorker.register('/firebase-messaging-sw.js', { scope: '/' });
+    await swReg.update().catch(() => {});
+    const activeReg = await navigator.serviceWorker.ready;
+
+    const messaging: Messaging = getMessaging(firebaseApp);
+    const token = await getToken(messaging, {
+      vapidKey,
+      serviceWorkerRegistration: activeReg,
+    });
+    if (!token || token.length < 16) {
+      return { enabled: false, reason: 'Could not obtain Web Push token from browser.' };
+    }
+
+    const prefix = isIosDevice() ? 'ios' : 'web';
+    const docId = `${prefix}_${await sha256Prefix(token)}`;
+    const ref = doc(db, 'users', uid, 'pushTokens', docId);
+    const existing = await getDoc(ref).catch(() => null);
+    await setDoc(ref, {
+      uid,
+      token,
+      platform: isIosDevice() ? 'web_ios' : 'web',
+      deviceLabel: isIosDevice() ? 'iPhone / iPad PWA' : 'Web Browser PWA',
+      createdAt: existing?.exists() && existing.get('createdAt') ? existing.get('createdAt') : serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    localStorage.setItem(LOCAL_TOKEN_DOC_KEY, docId);
+
+    if (!foregroundMessageBound) {
+      foregroundMessageBound = true;
+      onMessage(messaging, (payload) => {
+        const title = payload.data?.title || payload.notification?.title || 'AERM Alert';
+        const body = payload.data?.body || payload.notification?.body || '';
+        const type = payload.data?.type || 'system';
+        const referenceId = payload.data?.referenceId || '';
+        if (Notification.permission === 'granted' && body) {
+          swReg
+            .showNotification(title, {
+              body,
+              icon: '/icon-192.png',
+              badge: '/icon-192.png',
+              tag: payload.data?.notificationId || referenceId || 'aerm-alert',
+              data: {
+                url: `/?notifType=${encodeURIComponent(type)}&ref=${encodeURIComponent(referenceId)}`,
+                type,
+                referenceId,
+              },
+            })
+            .catch(() => {});
+        }
+      });
+    }
+
+    return { enabled: true };
+  } catch (err: unknown) {
+    return {
+      enabled: false,
+      reason: err instanceof Error ? err.message : 'Push notification registration failed.',
+    };
+  }
 }
 
 export async function unregisterWebPushToken(uid: string): Promise<void> {

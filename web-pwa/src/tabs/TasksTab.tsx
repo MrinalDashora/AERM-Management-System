@@ -1,19 +1,40 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   Circle,
   Clock,
+  Eye,
   Flame,
   Plus,
+  Search,
   Trash2,
   UserCheck,
+  Users,
   X,
 } from 'lucide-react';
 import { useAerm } from '../context/AermContext';
 import { acceptTask, createTask, deleteTask, toggleTaskCheckpoint } from '../lib/repository';
-import { belongsToTeam, formatEpoch, type TaskStatus } from '../types/aerm';
+import {
+  belongsToTeam,
+  formatEpoch,
+  getActiveLeaveForMember,
+  memberHeadTeamIds,
+  memberLeaderTeamIds,
+  memberUidOf,
+  type TaskStatus,
+  type WorkspaceMembership,
+  type WorkspaceTask,
+} from '../types/aerm';
+import { MemberAvatar } from '../components/MemberAvatar';
+import { MemberProfileModal } from '../components/MemberProfileModal';
 
-export const TasksTab: React.FC = () => {
+interface TasksTabProps {
+  initialTaskId?: string | null;
+  onClearInitialTask?: () => void;
+}
+
+export const TasksTab: React.FC<TasksTabProps> = ({ initialTaskId, onClearInitialTask }) => {
   const {
     user,
     myMembership,
@@ -22,19 +43,26 @@ export const TasksTab: React.FC = () => {
     teams,
     memberships,
     tasks,
+    leaveRequests,
     systemConfig,
     showToast,
   } = useAerm();
 
+  const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | TaskStatus>('all');
   const [teamFilter, setTeamFilter] = useState<string>('all');
   const [showCreate, setShowCreate] = useState(false);
+
+  // Detail modal state
+  const [detailTaskId, setDetailTaskId] = useState<string | null>(initialTaskId || null);
+  const [profileMember, setProfileMember] = useState<WorkspaceMembership | null>(null);
 
   // Create form state
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [teamId, setTeamId] = useState(teams[0]?.id || myMembership?.teamId || '');
   const [selectedAssignees, setSelectedAssignees] = useState<string[]>([]);
+  const [assigneeSearch, setAssigneeSearch] = useState('');
   const [deadlineLocal, setDeadlineLocal] = useState(() => {
     const dt = new Date(Date.now() + 48 * 60 * 60 * 1000);
     return dt.toISOString().slice(0, 16);
@@ -44,33 +72,80 @@ export const TasksTab: React.FC = () => {
   const [isPriority, setIsPriority] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+  const [busyCheckpointKey, setBusyCheckpointKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialTaskId) {
+      setDetailTaskId(initialTaskId);
+      onClearInitialTask?.();
+    }
+  }, [initialTaskId, onClearInitialTask]);
 
   const canCreateTask =
     isAdminOrOwner ||
     isCore ||
     myMembership?.role === 'team_head' ||
-    myMembership?.role === 'leader';
+    myMembership?.role === 'leader' ||
+    memberHeadTeamIds(myMembership).length > 0 ||
+    memberLeaderTeamIds(myMembership).length > 0;
+
+  const memberByUid = useMemo(() => {
+    const map = new Map<string, WorkspaceMembership>();
+    memberships.forEach((m) => {
+      const uid = memberUidOf(m);
+      if (uid) map.set(uid, m);
+    });
+    return map;
+  }, [memberships]);
 
   const filteredTasks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return tasks.filter((t) => {
       if (statusFilter !== 'all' && t.status !== statusFilter) return false;
       if (teamFilter !== 'all' && t.teamId !== teamFilter) return false;
-      return true;
+      if (!q) return true;
+      const hay = [
+        t.title,
+        t.description,
+        t.teamName,
+        t.createdByName,
+        ...(t.assigneeNames || []),
+        ...(t.checkpointTitles || []),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
     });
-  }, [tasks, statusFilter, teamFilter]);
+  }, [tasks, statusFilter, teamFilter, searchQuery]);
 
-  const effectiveTeamId = teamId || teams[0]?.id || myMembership?.teamId || 'executive';
-  const teamMembersForCreate = useMemo(
-    () =>
-      memberships.filter(
-        (m) => (m.accountStatus || 'active') !== 'suspended' && belongsToTeam(m, effectiveTeamId)
-      ),
-    [memberships, effectiveTeamId]
+  const detailTask: WorkspaceTask | null = useMemo(
+    () => (detailTaskId ? tasks.find((t) => t.id === detailTaskId) || null : null),
+    [tasks, detailTaskId]
   );
 
+  const effectiveTeamId = teamId || teams[0]?.id || myMembership?.teamId || 'executive';
+  const teamMembersForCreate = useMemo(() => {
+    const q = assigneeSearch.trim().toLowerCase();
+    return memberships.filter((m) => {
+      const uid = memberUidOf(m);
+      if (!uid) return false;
+      if ((m.accountStatus || 'active') === 'suspended') return false;
+      if (!belongsToTeam(m, effectiveTeamId)) return false;
+      if (!q) return true;
+      return (
+        m.displayName.toLowerCase().includes(q) ||
+        (m.designation || '').toLowerCase().includes(q) ||
+        (m.memberIdDisplay || '').toLowerCase().includes(q)
+      );
+    });
+  }, [memberships, effectiveTeamId, assigneeSearch]);
+
+  // Deterministic toggle using exact normalized uid (fixes multi-select/deselect glitch!)
   const toggleAssignee = (uid: string) => {
+    const clean = uid.trim();
+    if (!clean) return;
     setSelectedAssignees((prev) =>
-      prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid]
+      prev.includes(clean) ? prev.filter((id) => id !== clean) : [...prev, clean]
     );
   };
 
@@ -79,7 +154,9 @@ export const TasksTab: React.FC = () => {
     if (!title.trim()) return;
     const chosenTeam = teams.find((t) => t.id === effectiveTeamId);
     const chosenTeamName = chosenTeam?.name || myMembership?.teamName || 'Organization';
-    const assigneeObjs = memberships.filter((m) => selectedAssignees.includes(m.uid));
+    const assigneeObjs = selectedAssignees
+      .map((uid) => memberByUid.get(uid))
+      .filter((m): m is WorkspaceMembership => Boolean(m));
     const deadlineMs = deadlineLocal ? new Date(deadlineLocal).getTime() : Date.now() + 86400000;
 
     setSubmitting(true);
@@ -89,7 +166,7 @@ export const TasksTab: React.FC = () => {
         description,
         teamId: effectiveTeamId,
         teamName: chosenTeamName,
-        assigneeUids: assigneeObjs.map((m) => m.uid),
+        assigneeUids: assigneeObjs.map((m) => memberUidOf(m)),
         assigneeNames: assigneeObjs.map((m) => m.displayName),
         deadlineEpochMs: Number.isFinite(deadlineMs) ? deadlineMs : Date.now() + 86400000,
         requiredHours: Number(requiredHours) || 2,
@@ -103,6 +180,7 @@ export const TasksTab: React.FC = () => {
       setTitle('');
       setDescription('');
       setSelectedAssignees([]);
+      setAssigneeSearch('');
       setIsPriority(false);
       setShowCreate(false);
     } catch (err: unknown) {
@@ -126,16 +204,16 @@ export const TasksTab: React.FC = () => {
     }
   };
 
-  const handleToggleCheckpoint = async (taskId: string, idx: number) => {
-    const t = tasks.find((x) => x.id === taskId);
-    if (!t) return;
-    setBusyTaskId(taskId);
+  const handleToggleCheckpoint = async (task: WorkspaceTask, idx: number) => {
+    const key = `${task.id}_${idx}`;
+    if (busyCheckpointKey === key) return;
+    setBusyCheckpointKey(key);
     try {
-      await toggleTaskCheckpoint(t, idx);
+      await toggleTaskCheckpoint(task, idx);
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : 'Could not update checkpoint.', true);
     } finally {
-      setBusyTaskId(null);
+      setBusyCheckpointKey(null);
     }
   };
 
@@ -144,6 +222,7 @@ export const TasksTab: React.FC = () => {
     setBusyTaskId(taskId);
     try {
       await deleteTask(taskId);
+      if (detailTaskId === taskId) setDetailTaskId(null);
       showToast('Task deleted.');
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : 'Could not delete task.', true);
@@ -154,18 +233,47 @@ export const TasksTab: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      {/* Header & Filters */}
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-bold">Tasks &amp; Checkpoints</h2>
           <p className="text-xs text-[var(--ink-secondary)]">
-            {filteredTasks.length} task{filteredTasks.length === 1 ? '' : 's'} shown
+            {filteredTasks.length} of {tasks.length} task{tasks.length === 1 ? '' : 's'} shown
           </p>
         </div>
         {canCreateTask && (
-          <button onClick={() => setShowCreate(true)} className="aerm-btn-primary text-xs">
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedAssignees([]);
+              setAssigneeSearch('');
+              setShowCreate(true);
+            }}
+            className="aerm-btn-primary text-xs"
+          >
             <Plus className="w-4 h-4" />
             New Task
+          </button>
+        )}
+      </div>
+
+      {/* Search Bar */}
+      <div className="relative">
+        <Search className="w-4 h-4 text-[var(--ink-secondary)] absolute left-3.5 top-1/2 -translate-y-1/2" />
+        <input
+          className="aerm-input !pl-10"
+          placeholder="Search tasks by title, description, assignee, team, or checkpoint..."
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+        />
+        {searchQuery && (
+          <button
+            type="button"
+            onClick={() => setSearchQuery('')}
+            aria-label="Clear search"
+            className="absolute right-3 top-1/2 -translate-y-1/2 p-1 rounded-lg text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+          >
+            <X className="w-4 h-4" />
           </button>
         )}
       </div>
@@ -183,6 +291,7 @@ export const TasksTab: React.FC = () => {
           return (
             <button
               key={st}
+              type="button"
               onClick={() => setStatusFilter(st)}
               className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition border ${
                 active
@@ -215,13 +324,15 @@ export const TasksTab: React.FC = () => {
       {/* Task List */}
       {filteredTasks.length === 0 ? (
         <div className="aerm-card p-8 text-center text-sm text-[var(--ink-secondary)]">
-          No tasks match your current filters.
+          No tasks match your current search or filters.
         </div>
       ) : (
         <div className="space-y-3">
           {filteredTasks.map((task) => {
-            const flags = task.checkpointDoneFlags || [];
             const titles = task.checkpointTitles || [];
+            const flags = Array.from({ length: titles.length }, (_, i) =>
+              Boolean(task.checkpointDoneFlags?.[i])
+            );
             const doneCount = flags.filter(Boolean).length;
             const total = titles.length || 1;
             const pct = Math.round((doneCount / total) * 100);
@@ -247,7 +358,7 @@ export const TasksTab: React.FC = () => {
             return (
               <article key={task.id} className="aerm-card p-4 sm:p-5 space-y-3">
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 space-y-1">
+                  <div className="min-w-0 space-y-1 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       {task.isPriority && (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--priority-soft)] text-[var(--priority)]">
@@ -262,38 +373,79 @@ export const TasksTab: React.FC = () => {
                         {task.teamName}
                       </span>
                     </div>
-                    <h3 className="text-base font-bold leading-snug">{task.title}</h3>
+                    <button
+                      type="button"
+                      onClick={() => setDetailTaskId(task.id)}
+                      className="text-left text-base font-bold leading-snug hover:text-[var(--primary)] transition"
+                    >
+                      {task.title}
+                    </button>
                     {task.description && (
-                      <p className="text-xs text-[var(--ink-secondary)] whitespace-pre-wrap leading-relaxed">
+                      <p className="text-xs text-[var(--ink-secondary)] whitespace-pre-wrap leading-relaxed line-clamp-3">
                         {task.description}
                       </p>
                     )}
                   </div>
-                  {canDelete && (
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
-                      onClick={() => void handleDelete(task.id)}
-                      disabled={busyTaskId === task.id}
-                      aria-label="Delete task"
-                      className="p-2 rounded-xl text-[var(--ink-secondary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] transition"
+                      type="button"
+                      onClick={() => setDetailTaskId(task.id)}
+                      aria-label="View task details"
+                      className="p-2 rounded-xl text-[var(--ink-secondary)] hover:text-[var(--primary)] hover:bg-[var(--primary-soft)]/60 transition"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Eye className="w-4 h-4" />
                     </button>
-                  )}
+                    {canDelete && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDelete(task.id)}
+                        disabled={busyTaskId === task.id}
+                        aria-label="Delete task"
+                        className="p-2 rounded-xl text-[var(--ink-secondary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] transition"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                {/* Meta Row */}
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--ink-secondary)]">
+                {/* Meta Row with Clickable Assignee Chips */}
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[var(--ink-secondary)]">
                   <span className="inline-flex items-center gap-1">
                     <Clock className="w-3.5 h-3.5" />
                     Due {formatEpoch(task.deadlineEpochMs)}
                   </span>
-                  <span>Assignees: {task.assigneeNames.join(', ') || 'Entire Team'}</span>
                   <span>By {task.createdByName}</span>
+                  {task.assigneeUids.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {task.assigneeUids.slice(0, 4).map((uid, idx) => {
+                        const member = memberByUid.get(uid);
+                        const name = member?.displayName || task.assigneeNames?.[idx] || 'Member';
+                        return (
+                          <button
+                            key={`${task.id}_asgn_${uid}`}
+                            type="button"
+                            onClick={() => member && setProfileMember(member)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--ink)] hover:border-[var(--primary)] border border-transparent transition"
+                          >
+                            <MemberAvatar member={member} name={name} size="xs" className="!w-4 !h-4" />
+                            <span>{name}</span>
+                          </button>
+                        );
+                      })}
+                      {task.assigneeUids.length > 4 && (
+                        <span className="text-[11px]">+{task.assigneeUids.length - 4} more</span>
+                      )}
+                    </div>
+                  ) : (
+                    <span>Assignees: Entire Team</span>
+                  )}
                 </div>
 
                 {/* Accept Task CTA */}
                 {showAccept && (
                   <button
+                    type="button"
                     onClick={() => void handleAccept(task.id)}
                     disabled={busyTaskId === task.id}
                     className="aerm-btn-primary w-full sm:w-auto text-xs"
@@ -303,7 +455,7 @@ export const TasksTab: React.FC = () => {
                   </button>
                 )}
 
-                {/* Progress Bar + Checkpoints */}
+                {/* Progress Bar + Deterministic Checkpoints */}
                 {titles.length > 0 && (
                   <div className="space-y-2 pt-1">
                     <div className="flex items-center justify-between text-xs font-semibold">
@@ -318,15 +470,23 @@ export const TasksTab: React.FC = () => {
                         style={{ width: `${pct}%` }}
                       />
                     </div>
-                    <div className="space-y-1.5 pt-1">
+                    <div className="space-y-1 pt-1">
                       {titles.map((cpTitle, idx) => {
-                        const checked = Boolean(flags[idx]);
+                        const checked = flags[idx];
+                        const cpKey = `${task.id}_${idx}`;
+                        const isBusy = busyCheckpointKey === cpKey;
                         return (
                           <button
-                            key={`${task.id}_cp_${idx}`}
-                            onClick={() => void handleToggleCheckpoint(task.id, idx)}
-                            disabled={busyTaskId === task.id}
-                            className="w-full text-left flex items-center gap-2.5 p-2 rounded-xl hover:bg-[var(--bg-subtle)] transition"
+                            key={task.checkpointIds?.[idx] ? `${task.id}_${task.checkpointIds[idx]}_${idx}` : cpKey}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleToggleCheckpoint(task, idx);
+                            }}
+                            disabled={isBusy}
+                            className={`w-full text-left flex items-center gap-2.5 p-2 rounded-xl hover:bg-[var(--bg-subtle)] transition ${
+                              isBusy ? 'opacity-60' : ''
+                            }`}
                           >
                             {checked ? (
                               <CheckCircle2 className="w-4 h-4 text-[var(--success)] shrink-0" />
@@ -349,6 +509,155 @@ export const TasksTab: React.FC = () => {
               </article>
             );
           })}
+        </div>
+      )}
+
+      {/* Task Detail Modal */}
+      {detailTask && (
+        <div
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
+          onClick={() => setDetailTaskId(null)}
+        >
+          <div
+            className="aerm-card max-w-xl w-full max-h-[90vh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {detailTask.isPriority && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--priority-soft)] text-[var(--priority)]">
+                      <Flame className="w-3 h-3" />
+                      PRIORITY
+                    </span>
+                  )}
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-[var(--primary-soft)] text-[var(--primary)]">
+                    {detailTask.status.replace('_', ' ')}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--bg-subtle)] text-[var(--ink-secondary)]">
+                    {detailTask.teamName}
+                  </span>
+                </div>
+                <h3 className="text-lg font-bold leading-snug">{detailTask.title}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailTaskId(null)}
+                aria-label="Close task detail"
+                className="p-2 rounded-xl text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {detailTask.description && (
+              <p className="text-sm text-[var(--ink)] whitespace-pre-wrap leading-relaxed rounded-xl bg-[var(--bg-subtle)] p-3.5">
+                {detailTask.description}
+              </p>
+            )}
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+              <div className="rounded-xl bg-[var(--bg-subtle)] p-2.5">
+                <div className="text-[10px] text-[var(--ink-secondary)] uppercase">Deadline</div>
+                <div className="font-semibold mt-0.5">{formatEpoch(detailTask.deadlineEpochMs)}</div>
+              </div>
+              <div className="rounded-xl bg-[var(--bg-subtle)] p-2.5">
+                <div className="text-[10px] text-[var(--ink-secondary)] uppercase">Est. Effort</div>
+                <div className="font-semibold mt-0.5">{detailTask.requiredHours || 0} hrs</div>
+              </div>
+              <div className="rounded-xl bg-[var(--bg-subtle)] p-2.5">
+                <div className="text-[10px] text-[var(--ink-secondary)] uppercase">Created By</div>
+                <div className="font-semibold mt-0.5 truncate">{detailTask.createdByName}</div>
+              </div>
+            </div>
+
+            {/* Assignees & Acceptance */}
+            <div className="space-y-2">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--ink-secondary)] flex items-center gap-1.5">
+                <Users className="w-3.5 h-3.5" />
+                Assignees ({detailTask.assigneeUids.length || 'Team-Wide'})
+              </h4>
+              {detailTask.assigneeUids.length === 0 ? (
+                <p className="text-xs text-[var(--ink-secondary)]">Assigned to all members of {detailTask.teamName}.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {detailTask.assigneeUids.map((uid, idx) => {
+                    const member = memberByUid.get(uid);
+                    const accepted = (detailTask.acceptedByUids || []).includes(uid);
+                    const onLeave = Boolean(getActiveLeaveForMember(uid, leaveRequests));
+                    return (
+                      <button
+                        key={`dt_${uid}`}
+                        type="button"
+                        onClick={() => member && setProfileMember(member)}
+                        className="w-full text-left rounded-xl bg-[var(--bg-subtle)] p-2.5 flex items-center justify-between gap-2 hover:border-[var(--primary)] border border-transparent transition"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <MemberAvatar
+                            member={member}
+                            name={detailTask.assigneeNames?.[idx] || 'Member'}
+                            size="xs"
+                            onLeave={onLeave}
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold truncate">
+                              {member?.displayName || detailTask.assigneeNames?.[idx] || 'Member'}
+                            </div>
+                            <div className="text-[10px] text-[var(--ink-secondary)] truncate">
+                              {member?.designation || 'Team Member'}
+                              {onLeave ? ' • ON LEAVE' : ''}
+                            </div>
+                          </div>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                            accepted
+                              ? 'bg-[var(--success-soft)] text-[var(--success)]'
+                              : 'bg-[var(--warning-soft)] text-[var(--warning)]'
+                          }`}
+                        >
+                          {accepted ? 'Accepted' : 'Pending'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Interactive Checkpoints */}
+            {(detailTask.checkpointTitles || []).length > 0 && (
+              <div className="space-y-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--ink-secondary)]">
+                  Checkpoints
+                </h4>
+                <div className="space-y-1">
+                  {detailTask.checkpointTitles.map((cpTitle, idx) => {
+                    const checked = Boolean(detailTask.checkpointDoneFlags?.[idx]);
+                    const cpKey = `${detailTask.id}_${idx}`;
+                    return (
+                      <button
+                        key={`dt_cp_${idx}`}
+                        type="button"
+                        onClick={() => void handleToggleCheckpoint(detailTask, idx)}
+                        disabled={busyCheckpointKey === cpKey}
+                        className="w-full text-left flex items-center gap-2.5 p-2.5 rounded-xl bg-[var(--bg-subtle)] hover:border-[var(--primary)] border border-transparent transition"
+                      >
+                        {checked ? (
+                          <CheckCircle2 className="w-4 h-4 text-[var(--success)] shrink-0" />
+                        ) : (
+                          <Circle className="w-4 h-4 text-[var(--ink-secondary)] shrink-0" />
+                        )}
+                        <span className={`text-xs ${checked ? 'line-through text-[var(--ink-secondary)]' : ''}`}>
+                          {cpTitle}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -402,6 +711,7 @@ export const TasksTab: React.FC = () => {
                     onChange={(e) => {
                       setTeamId(e.target.value);
                       setSelectedAssignees([]);
+                      setAssigneeSearch('');
                     }}
                   >
                     {teams.map((t) => (
@@ -435,31 +745,72 @@ export const TasksTab: React.FC = () => {
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold mb-1.5">
-                  Assignees ({selectedAssignees.length} selected)
-                </label>
-                <div className="max-h-32 overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-2 space-y-1">
+              {/* Deterministic Assignee Picker (Fixes wrong-member selection/deselection glitch) */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-semibold">
+                    Assignees ({selectedAssignees.length} selected)
+                  </label>
+                  {selectedAssignees.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedAssignees([])}
+                      className="text-[11px] font-semibold text-[var(--primary)] hover:underline"
+                    >
+                      Clear all
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  className="aerm-input !py-1.5 !text-xs"
+                  placeholder="Filter team members..."
+                  value={assigneeSearch}
+                  onChange={(e) => setAssigneeSearch(e.target.value)}
+                />
+                <div className="max-h-40 overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-1.5 space-y-1">
                   {teamMembersForCreate.length === 0 ? (
-                    <p className="text-xs text-[var(--ink-secondary)] p-1">
+                    <p className="text-xs text-[var(--ink-secondary)] p-2">
                       No active members in this team yet.
                     </p>
                   ) : (
-                    teamMembersForCreate.map((m) => (
-                      <label
-                        key={m.uid}
-                        className="flex items-center gap-2 p-1.5 rounded-lg hover:bg-[var(--bg-surface)] cursor-pointer text-xs"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={selectedAssignees.includes(m.uid)}
-                          onChange={() => toggleAssignee(m.uid)}
-                          className="accent-[var(--primary)]"
-                        />
-                        <span className="font-medium">{m.displayName}</span>
-                        <span className="text-[var(--ink-secondary)] ml-auto">{m.designation}</span>
-                      </label>
-                    ))
+                    teamMembersForCreate.map((m) => {
+                      const mUid = memberUidOf(m);
+                      const isSelected = selectedAssignees.includes(mUid);
+                      const onLeave = Boolean(getActiveLeaveForMember(mUid, leaveRequests));
+                      return (
+                        <button
+                          key={mUid}
+                          type="button"
+                          onClick={() => toggleAssignee(mUid)}
+                          className={`w-full text-left flex items-center gap-2.5 p-2 rounded-lg text-xs transition border ${
+                            isSelected
+                              ? 'bg-[var(--primary-soft)] border-[var(--primary)]/40 text-[var(--ink)]'
+                              : 'bg-transparent border-transparent hover:bg-[var(--bg-surface)] text-[var(--ink)]'
+                          }`}
+                        >
+                          <span
+                            className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                              isSelected
+                                ? 'bg-[var(--primary)] border-[var(--primary)] text-white'
+                                : 'border-[var(--border)] bg-[var(--bg-surface)]'
+                            }`}
+                          >
+                            {isSelected && <Check className="w-3 h-3" />}
+                          </span>
+                          <MemberAvatar member={m} size="xs" onLeave={onLeave} />
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold truncate">
+                              {m.displayName}
+                              {onLeave ? ' (On Leave)' : ''}
+                            </div>
+                            <div className="text-[10px] text-[var(--ink-secondary)] truncate">
+                              {m.designation || 'Member'}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })
                   )}
                 </div>
               </div>
@@ -506,6 +857,9 @@ export const TasksTab: React.FC = () => {
           </form>
         </div>
       )}
+
+      {/* Member Profile Modal */}
+      <MemberProfileModal member={profileMember} onClose={() => setProfileMember(null)} />
     </div>
   );
 };

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   CalendarClock,
@@ -9,6 +9,7 @@ import {
   Shield,
   Sun,
   UserCircle2,
+  Users,
   X,
 } from 'lucide-react';
 import { useAerm } from './context/AermContext';
@@ -20,13 +21,21 @@ import {
   GoogleSignInScreen,
   SyncErrorScreen,
 } from './components/AuthScreens';
+import { MemberAvatar } from './components/MemberAvatar';
 import { IosInstallBanner, PriorityNoticeModal } from './components/PriorityNoticeModal';
 import { HomeTab, type NavTabId } from './tabs/HomeTab';
 import { TasksTab } from './tabs/TasksTab';
-import { PulseTab } from './tabs/PulseTab';
+import { DirectoryTab } from './tabs/DirectoryTab';
+import { PulseTab, type PulseSubTab } from './tabs/PulseTab';
 import { MeetsTab } from './tabs/MeetsTab';
-import { AdminTab } from './tabs/AdminTab';
+import { AdminTab, type AdminSubTab } from './tabs/AdminTab';
 import { AlertsTab, ProfileTab } from './tabs/AlertsAndProfileTab';
+import {
+  getActiveLeaveForMember,
+  memberUidOf,
+  todayDateKey,
+  type WorkspaceNotification,
+} from './types/aerm';
 
 export const App: React.FC = () => {
   const {
@@ -40,6 +49,7 @@ export const App: React.FC = () => {
     isOwner,
     isAdminOrOwner,
     isTech,
+    leaveRequests,
     unreadNotificationsCount,
     toast,
     clearToast,
@@ -54,10 +64,121 @@ export const App: React.FC = () => {
     return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
   });
 
+  // Deep-link states for notification redirects & Home quick-open
+  const [initialTaskId, setInitialTaskId] = useState<string | null>(null);
+  const [initialMeetingId, setInitialMeetingId] = useState<string | null>(null);
+  const [initialMeetFilter, setInitialMeetFilter] = useState<
+    'all' | 'upcoming' | 'completed' | 'requests' | null
+  >(null);
+  const [initialPulseSubTab, setInitialPulseSubTab] = useState<PulseSubTab | null>(null);
+  const [highlightNoticeId, setHighlightNoticeId] = useState<string | null>(null);
+  const [initialTeamId, setInitialTeamId] = useState<string | null>(null);
+  const [initialAdminSubTab, setInitialAdminSubTab] = useState<AdminSubTab | null>(null);
+
+  const showAdminTab = isAdminOrOwner || isTech;
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
     window.localStorage.setItem('aerm_theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
+
+  const navigateByNotification = useCallback(
+    (rawType: string, referenceId?: string) => {
+      const type = (rawType || '').toLowerCase();
+      const ref = (referenceId || '').trim();
+
+      if (type === 'task' || type === 'task_deadline') {
+        setInitialTaskId(ref || null);
+        setActiveTab('tasks');
+        return;
+      }
+      if (type === 'meeting') {
+        setInitialMeetFilter(null);
+        setInitialMeetingId(ref || null);
+        setActiveTab('meets');
+        return;
+      }
+      if (type === 'meeting_request') {
+        setInitialMeetingId(null);
+        setInitialMeetFilter('requests');
+        setActiveTab('meets');
+        return;
+      }
+      if (type === 'announcement' || type === 'notice') {
+        setInitialPulseSubTab('notices');
+        setHighlightNoticeId(ref || null);
+        setActiveTab('pulse');
+        return;
+      }
+      if (type === 'feed') {
+        setInitialPulseSubTab('stream');
+        setHighlightNoticeId(null);
+        setActiveTab('pulse');
+        return;
+      }
+      if (type === 'leave') {
+        setInitialPulseSubTab('leave');
+        setHighlightNoticeId(null);
+        setActiveTab('pulse');
+        return;
+      }
+      if (type === 'member_request') {
+        if (showAdminTab) {
+          setInitialAdminSubTab('invites');
+          setActiveTab('admin');
+        } else {
+          setActiveTab('directory');
+        }
+        return;
+      }
+      setActiveTab('home');
+    },
+    [showAdminTab]
+  );
+
+  // Handle deep links from URL query (?notifType=...&ref=...) on cold open from push notification
+  useEffect(() => {
+    if (typeof window === 'undefined' || !user || !membershipLoaded) return;
+    const params = new URLSearchParams(window.location.search);
+    const notifType = params.get('notifType');
+    const ref = params.get('ref') || '';
+    if (notifType) {
+      navigateByNotification(notifType, ref);
+      // Clean URL without reloading
+      const cleanUrl = window.location.pathname + window.location.hash;
+      window.history.replaceState({}, '', cleanUrl);
+    }
+  }, [user, membershipLoaded, navigateByNotification]);
+
+  // Handle Service Worker postMessage when user taps a push notification while app is open/backgrounded
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handler = (event: MessageEvent) => {
+      const data = event.data as
+        | { type?: string; notifType?: string; referenceId?: string }
+        | undefined;
+      if (data?.type === 'AERM_NAVIGATE' && data.notifType) {
+        navigateByNotification(data.notifType, data.referenceId);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handler);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handler);
+    };
+  }, [navigateByNotification]);
+
+  const myActiveLeave = useMemo(() => {
+    const uid = memberUidOf(myMembership) || user?.uid || '';
+    if (!uid) return null;
+    return getActiveLeaveForMember(uid, leaveRequests, todayDateKey());
+  }, [myMembership, user, leaveRequests]);
+
+  const handleOpenNotification = useCallback(
+    (n: WorkspaceNotification) => {
+      navigateByNotification(n.type, n.referenceId);
+    },
+    [navigateByNotification]
+  );
 
   const toastNode = toast ? (
     <div className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 w-full max-w-md">
@@ -69,7 +190,11 @@ export const App: React.FC = () => {
         }`}
       >
         <span>{toast.message}</span>
-        <button onClick={clearToast} aria-label="Dismiss notification" className="p-0.5 opacity-80 hover:opacity-100">
+        <button
+          onClick={clearToast}
+          aria-label="Dismiss notification"
+          className="p-0.5 opacity-80 hover:opacity-100"
+        >
           <X className="w-4 h-4" />
         </button>
       </div>
@@ -108,31 +233,27 @@ export const App: React.FC = () => {
     return <AccountGateScreen mode="maintenance" message={systemConfig.maintenanceMessage} />;
   }
 
-  const showAdminTab = isAdminOrOwner || isTech;
-  const initials = (myMembership?.displayName || user.displayName || 'AE')
-    .split(' ')
-    .map((p) => p[0])
-    .join('')
-    .slice(0, 2)
-    .toUpperCase();
-
-  const primaryNav: Array<{ id: NavTabId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  const primaryNav: Array<{
+    id: NavTabId;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
     { id: 'home', label: 'Home', icon: Home },
     { id: 'tasks', label: 'Tasks', icon: ListChecks },
+    { id: 'directory', label: 'Directory', icon: Users },
     { id: 'pulse', label: 'Pulse', icon: Megaphone },
     { id: 'meets', label: 'Meets', icon: CalendarClock },
-    showAdminTab
-      ? { id: 'admin', label: 'Admin', icon: Shield }
-      : { id: 'profile', label: 'Profile', icon: UserCircle2 },
+    ...(showAdminTab ? [{ id: 'admin' as NavTabId, label: 'Admin', icon: Shield }] : []),
   ];
 
   const titles: Record<NavTabId, string> = {
     home: 'AERM Home',
     tasks: 'Tasks',
-    pulse: 'Pulse',
-    meets: 'Meets',
-    admin: 'Admin',
-    alerts: 'Alerts',
+    directory: 'Directory & Teams',
+    pulse: 'Pulse & Leave',
+    meets: 'Meetings & MOMs',
+    admin: 'Admin Console',
+    alerts: 'Notifications',
     profile: 'Profile',
   };
 
@@ -154,7 +275,7 @@ export const App: React.FC = () => {
           {[
             ...primaryNav,
             { id: 'alerts' as NavTabId, label: 'Alerts', icon: Bell },
-            ...(showAdminTab ? [{ id: 'profile' as NavTabId, label: 'Profile', icon: UserCircle2 }] : []),
+            { id: 'profile' as NavTabId, label: 'Profile', icon: UserCircle2 },
           ].map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -238,13 +359,18 @@ export const App: React.FC = () => {
               <button
                 onClick={() => setActiveTab('profile')}
                 aria-label="Profile"
-                className={`w-10 h-10 rounded-full font-bold text-xs flex items-center justify-center border transition ${
+                className={`rounded-full p-0.5 transition ring-2 ${
                   activeTab === 'profile'
-                    ? 'bg-[var(--primary)] text-white border-[var(--primary)]'
-                    : 'bg-[var(--primary-soft)] text-[var(--primary)] border-[var(--primary)]/30'
+                    ? 'ring-[var(--primary)]'
+                    : 'ring-transparent hover:ring-[var(--primary)]/50'
                 }`}
               >
-                {initials}
+                <MemberAvatar
+                  member={myMembership}
+                  name={myMembership?.displayName || user.displayName || 'AE'}
+                  size="sm"
+                  onLeave={Boolean(myActiveLeave)}
+                />
               </button>
             </div>
           </div>
@@ -253,12 +379,63 @@ export const App: React.FC = () => {
         {/* Page Body */}
         <main className="flex-1 w-full max-w-5xl mx-auto px-4 pt-4 pb-24 md:pb-10">
           <IosInstallBanner />
-          {activeTab === 'home' && <HomeTab onNavigate={setActiveTab} />}
-          {activeTab === 'tasks' && <TasksTab />}
-          {activeTab === 'pulse' && <PulseTab />}
-          {activeTab === 'meets' && <MeetsTab />}
-          {activeTab === 'admin' && showAdminTab && <AdminTab />}
-          {activeTab === 'alerts' && <AlertsTab />}
+          {activeTab === 'home' && (
+            <HomeTab
+              onNavigate={setActiveTab}
+              onOpenTask={(tid) => {
+                setInitialTaskId(tid);
+                setActiveTab('tasks');
+              }}
+              onOpenMeeting={(mid) => {
+                setInitialMeetingId(mid);
+                setActiveTab('meets');
+              }}
+              onOpenTeam={(teamId) => {
+                setInitialTeamId(teamId);
+                setActiveTab('directory');
+              }}
+              onOpenLeave={() => {
+                setInitialPulseSubTab('leave');
+                setActiveTab('pulse');
+              }}
+            />
+          )}
+          {activeTab === 'tasks' && (
+            <TasksTab
+              initialTaskId={initialTaskId}
+              onClearInitialTask={() => setInitialTaskId(null)}
+            />
+          )}
+          {activeTab === 'directory' && (
+            <DirectoryTab
+              initialTeamId={initialTeamId}
+              onClearInitialTeam={() => setInitialTeamId(null)}
+            />
+          )}
+          {activeTab === 'pulse' && (
+            <PulseTab
+              initialSubTab={initialPulseSubTab}
+              highlightNoticeId={highlightNoticeId}
+              onClearInitial={() => setInitialPulseSubTab(null)}
+            />
+          )}
+          {activeTab === 'meets' && (
+            <MeetsTab
+              initialMeetingId={initialMeetingId}
+              initialFilter={initialMeetFilter}
+              onClearInitial={() => {
+                setInitialMeetingId(null);
+                setInitialMeetFilter(null);
+              }}
+            />
+          )}
+          {activeTab === 'admin' && showAdminTab && (
+            <AdminTab
+              initialSubTab={initialAdminSubTab}
+              onClearInitial={() => setInitialAdminSubTab(null)}
+            />
+          )}
+          {activeTab === 'alerts' && <AlertsTab onOpenNotification={handleOpenNotification} />}
           {activeTab === 'profile' && (
             <ProfileTab darkMode={darkMode} onToggleDarkMode={() => setDarkMode((d) => !d)} />
           )}
@@ -266,7 +443,7 @@ export const App: React.FC = () => {
 
         {/* Mobile Bottom Navigation Bar */}
         <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-[var(--bg-surface)]/95 backdrop-blur-md border-t border-[var(--border)] safe-bottom">
-          <div className="grid grid-cols-5 h-16 px-1">
+          <div className={`grid ${showAdminTab ? 'grid-cols-6' : 'grid-cols-5'} h-16 px-0.5`}>
             {primaryNav.map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.id;
@@ -274,17 +451,19 @@ export const App: React.FC = () => {
                 <button
                   key={item.id}
                   onClick={() => setActiveTab(item.id)}
-                  className="flex flex-col items-center justify-center gap-1"
+                  className="flex flex-col items-center justify-center gap-0.5 min-w-0"
                 >
                   <span
-                    className={`px-3.5 py-1 rounded-full transition ${
-                      active ? 'bg-[var(--primary-soft)] text-[var(--primary)]' : 'text-[var(--ink-secondary)]'
+                    className={`px-2.5 py-1 rounded-full transition ${
+                      active
+                        ? 'bg-[var(--primary-soft)] text-[var(--primary)]'
+                        : 'text-[var(--ink-secondary)]'
                     }`}
                   >
-                    <Icon className="w-5 h-5" />
+                    <Icon className="w-4 h-4 sm:w-5 sm:h-5" />
                   </span>
                   <span
-                    className={`text-[10px] font-semibold ${
+                    className={`text-[10px] font-semibold truncate max-w-full ${
                       active ? 'text-[var(--primary)]' : 'text-[var(--ink-secondary)]'
                     }`}
                   >

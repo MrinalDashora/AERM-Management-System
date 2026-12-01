@@ -249,7 +249,7 @@ export const SyncErrorScreen: React.FC<{ error: string }> = ({ error }) => {
         </div>
         <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
           {isQuotaError
-            ? 'Your Firebase Spark (free) daily read/write quota is exhausted. It resets automatically at 12:30 PM IST (Midnight Pacific Time), or you can upgrade the project to the Firebase Blaze plan in Firebase Console for immediate access.'
+            ? 'Your Firebase Spark (free) daily read/write quota is exhausted. It resets automatically at Midnight Pacific Time (1:30 PM IST in winter / 12:30 PM IST in summer), or you can switch to the Firebase Blaze plan in Firebase Console for immediate access.'
             : 'If you are using an Ad Blocker (like Adblock Plus), pause it for this site and tap Retry Sync. Also verify your Vercel Firebase environment variables match the AERM project.'}
         </p>
         <div className="grid grid-cols-2 gap-2">

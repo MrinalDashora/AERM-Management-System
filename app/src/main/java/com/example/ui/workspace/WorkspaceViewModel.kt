@@ -255,21 +255,28 @@ class WorkspaceViewModel(
 
     // Stable subscription scope derived from membership/owner state so non-access fields
     // (like lastSeenAt, updatedAt, displayName) NEVER tear down & re-read Firestore streams.
+    // Also pauses all workspace collection listeners when Maintenance Mode locks out a non-Tech user.
     private val accessScopeKey: StateFlow<AccessScopeKey> = combine(
         myMembership,
         isGlobalOwner,
         systemConfig
     ) { membership, isOwner, sys ->
         val effectiveOwner = isOwner || (currentUserId.isNotBlank() && sys?.ownerUid == currentUserId)
+        val isTechListed = sys?.techMemberUids?.contains(currentUserId) == true || membership?.isTechMember == true
+        val canBypassMaintenance = effectiveOwner || isTechListed || membership?.isTechTeamMember() == true
+        val maintenanceLocked = (sys?.maintenanceMode == true) && !canBypassMaintenance
+        val isSuspended = membership?.isSuspendedAccount() == true && !effectiveOwner
+        val isInactive = membership?.isInactiveAccount() == true && !effectiveOwner
+        val blocked = maintenanceLocked || isSuspended || isInactive
         val role = if (effectiveOwner) MemberRole.OWNER else (membership?.roleEnum() ?: MemberRole.MEMBER)
         AccessScopeKey(
-            hasMembership = membership != null,
-            isOwner = effectiveOwner,
+            hasMembership = (membership != null) && !blocked,
+            isOwner = effectiveOwner && !blocked,
             role = role,
-            isAdminOrOwner = effectiveOwner || membership?.isAdminOrOwner() == true,
-            isCore = membership?.isCore() == true,
-            isTeamHead = membership?.isTeamHead() == true,
-            isSuspended = membership?.isSuspendedAccount() == true,
+            isAdminOrOwner = !blocked && (effectiveOwner || membership?.isAdminOrOwner() == true),
+            isCore = !blocked && (membership?.isCore() == true),
+            isTeamHead = !blocked && (membership?.isTeamHead() == true),
+            isSuspended = isSuspended,
             allTeamIds = membership?.allTeamIds().orEmpty().sorted(),
             headTeamIds = membership?.headTeamIds().orEmpty().sorted(),
             announcementTeams = membership?.announcementReadableTeamIds().orEmpty().sorted(),
@@ -372,7 +379,7 @@ class WorkspaceViewModel(
                 ).asUiState("tasks")
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+        .stateIn(viewModelScope, SharingStarted.Lazily, UiState.Loading)
 
     val feedUiState: StateFlow<UiState<List<FeedPost>>> = combine(
         _activeWorkspaceId,
@@ -388,7 +395,7 @@ class WorkspaceViewModel(
                 repository.observeFeedPosts(ws.id, currentUserId).asUiState("activity feed")
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+        .stateIn(viewModelScope, SharingStarted.Lazily, UiState.Loading)
 
     val meetingsUiState: StateFlow<UiState<List<WorkspaceMeeting>>> = combine(
         _activeWorkspaceId,
@@ -415,7 +422,7 @@ class WorkspaceViewModel(
                 ).asUiState("meetings")
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+        .stateIn(viewModelScope, SharingStarted.Lazily, UiState.Loading)
 
     val meetingRequests: StateFlow<List<MeetingRequest>> = combine(
         _activeWorkspaceId,
@@ -525,7 +532,7 @@ class WorkspaceViewModel(
                 ).asUiState("attendance")
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+        .stateIn(viewModelScope, SharingStarted.Lazily, UiState.Loading)
 
     val leaveRequestsUiState: StateFlow<UiState<List<LeaveRequest>>> = combine(
         _activeWorkspaceId,
@@ -626,16 +633,26 @@ class WorkspaceViewModel(
         .catch { e -> Log.w(TAG, "MemberJoinRequests error", unwrapFirestore(e)) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val notificationsUiState: StateFlow<UiState<List<WorkspaceNotification>>> = _activeWorkspaceId
-        .flatMapLatest { ws ->
-            repository.observeNotifications(ws.id, currentUserId).asUiState("notifications")
+    val notificationsUiState: StateFlow<UiState<List<WorkspaceNotification>>> = combine(
+        _activeWorkspaceId,
+        accessScopeKey.map { it.hasMembership || it.isOwner }.distinctUntilChanged()
+    ) { ws, canRead ->
+        ws to canRead
+    }
+        .distinctUntilChanged()
+        .flatMapLatest { (ws, canRead) ->
+            if (!canRead) {
+                flowOf(UiState.Success(emptyList()))
+            } else {
+                repository.observeNotifications(ws.id, currentUserId).asUiState("notifications")
+            }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+        .stateIn(viewModelScope, SharingStarted.Lazily, UiState.Loading)
 
     val emailOutbox: StateFlow<List<EmailOutboxRecord>> =
         repository.observeEmailOutbox(currentUserId)
             .catch { e -> Log.w(TAG, "Outbox error", unwrapFirestore(e)) }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+            .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     private var ownerRoleSyncAttempted = false
 
@@ -711,6 +728,7 @@ class WorkspaceViewModel(
             // Post real Android system notifications with ringtone sound for new unread workspace alerts
             viewModelScope.launch {
                 val deliveredLocal = mutableSetOf<String>()
+                val attemptedOtaReadIds = mutableSetOf<String>()
                 var initializedFromStore = false
                 notificationsUiState.collect { state ->
                     if (myMembership.value?.isSuspendedAccount() == true) return@collect
@@ -730,16 +748,18 @@ class WorkspaceViewModel(
                             }
                         }
                         val staleOtaNotifs = unread.filter { notif ->
-                            OtaUpdateManager.isNotificationForInstalledOrOlderVersion(
-                                type = notif.type,
-                                referenceId = notif.referenceId,
-                                title = notif.title,
-                                body = notif.body
-                            )
+                            notif.id !in attemptedOtaReadIds &&
+                                OtaUpdateManager.isNotificationForInstalledOrOlderVersion(
+                                    type = notif.type,
+                                    referenceId = notif.referenceId,
+                                    title = notif.title,
+                                    body = notif.body
+                                )
                         }
                         if (staleOtaNotifs.isNotEmpty()) {
                             val wsId = _activeWorkspaceId.value.id
                             val staleOtaIds = staleOtaNotifs.map { it.id }
+                            attemptedOtaReadIds.addAll(staleOtaIds)
                             deliveredLocal.addAll(staleOtaIds)
                             sessionPreferences?.markNotificationsDelivered(staleOtaIds)
                             staleOtaNotifs.forEach { notif ->
@@ -788,7 +808,10 @@ class WorkspaceViewModel(
         val membership = myMembership.value ?: return
         if (!membership.isActiveAccount()) return
         val now = System.currentTimeMillis()
-        if (!force && now - lastSeenTouchEpochMs < 600_000L) return
+        // Strictly cap lastSeen writes to once per 30 min so memberships listeners across
+        // all online devices don't get flooded with N^2 broadcast reads.
+        if (lastSeenTouchEpochMs > 0L && now - lastSeenTouchEpochMs < 1_800_000L) return
+        if (!force && now - lastSeenTouchEpochMs < 1_800_000L) return
         lastSeenTouchEpochMs = now
         val ws = _activeWorkspaceId.value
         viewModelScope.launch {

@@ -3018,6 +3018,7 @@ class AermRepository(
         val colPath = "workspaces/$workspaceId/feedPosts"
         emitAll(
             db.collection("workspaces").document(workspaceId).collection("feedPosts")
+                .limit(60)
                 .snapshots()
                 .map { snap ->
                     snap.toObjects(FeedPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -4030,6 +4031,7 @@ class AermRepository(
         emitAll(
             db.collection("workspaces").document(workspaceId).collection("notifications")
                 .whereEqualTo("recipientUid", recipientUid)
+                .limit(50)
                 .snapshots()
                 .map { snap ->
                     snap.toObjects(WorkspaceNotification::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -4391,7 +4393,7 @@ class AermRepository(
             else -> baseRef.whereEqualTo("uid", viewerUid)
         }
         emitAll(
-            query.snapshots()
+            query.limit(150).snapshots()
                 .map { snap ->
                     snap.toObjects(AttendanceRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                         .sortedWith(compareByDescending<AttendanceRecord> { it.dateKey }.thenBy { it.displayName.lowercase() })
@@ -5292,6 +5294,7 @@ class AermRepository(
         emitAll(
             db.collection("emailOutbox")
                 .whereEqualTo("senderUid", senderUid)
+                .limit(50)
                 .snapshots()
                 .map { snap ->
                     snap.toObjects(EmailOutboxRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)

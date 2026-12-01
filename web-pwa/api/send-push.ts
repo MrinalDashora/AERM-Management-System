@@ -119,7 +119,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
     const rawRecipients = Array.isArray(body.recipientUids) ? body.recipientUids : [];
     const recipientUids: string[] = Array.from(
-      new Set(
+      new Set<string>(
         rawRecipients
           .filter((u: unknown): u is string => typeof u === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(u.trim()))
           .map((u: string) => u.trim())
@@ -176,8 +176,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const messaging = app.messaging();
     const channelId = channelForType(type);
+    const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+    const baseHttpsOrigin =
+      allowedOrigin && allowedOrigin.startsWith('https://')
+        ? allowedOrigin.replace(/\/+$/, '')
+        : hostHeader && !hostHeader.startsWith('localhost') && !hostHeader.startsWith('127.0.0.1')
+        ? `https://${hostHeader}`
+        : '';
+    const deepPath = `/?notifType=${encodeURIComponent(type)}&ref=${encodeURIComponent(referenceId)}`;
+    const absoluteDeepLink = baseHttpsOrigin ? `${baseHttpsOrigin}${deepPath}` : '';
+
     let totalSent = 0;
     const staleRefs: DocumentReference[] = [];
+    const errorReasons = new Set<string>();
 
     for (let i = 0; i < entries.length; i += 450) {
       const batch = entries.slice(i, i + 450);
@@ -217,20 +228,33 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         webpush: {
           headers: {
             Urgency: 'high',
+            TTL: '86400',
           },
           notification: {
             title: title || 'AERM Alert',
             body: messageBody,
-            icon: '/icon-192.png',
-            badge: '/icon-192.png',
+            icon: baseHttpsOrigin ? `${baseHttpsOrigin}/icon-192.png` : '/icon-192.png',
+            badge: baseHttpsOrigin ? `${baseHttpsOrigin}/icon-192.png` : '/icon-192.png',
+            tag: notificationId || `${type}_${referenceId || Date.now()}`,
+            renotify: true,
+            data: {
+              url: deepPath,
+              type,
+              referenceId,
+            },
           },
+          ...(absoluteDeepLink ? { fcmOptions: { link: absoluteDeepLink } } : {}),
         },
       });
 
       totalSent += result.successCount;
       result.responses.forEach((resp, idx) => {
         if (!resp.success) {
-          const code = resp.error?.code || '';
+          const code = resp.error?.code || 'unknown';
+          const msg = resp.error?.message || '';
+          if (errorReasons.size < 3) {
+            errorReasons.add(msg ? `${code}: ${msg}` : code);
+          }
           if (
             code === 'messaging/registration-token-not-registered' ||
             code === 'messaging/invalid-registration-token'
@@ -251,6 +275,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       sent: totalSent,
       targetedDevices: entries.length,
       pruned: staleRefs.length,
+      errors: Array.from(errorReasons),
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Push dispatch failed';

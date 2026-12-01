@@ -148,6 +148,27 @@ export interface FeedPost {
   updatedAt?: Timestamp | null;
 }
 
+export interface DepartmentInfo {
+  id: string;
+  workspaceId: string;
+  teamId: string;
+  teamName: string;
+  description: string;
+  guidelines: string;
+  updatedByUid: string;
+  updatedByName: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface DownloadedDocument {
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  blob: Blob;
+  blobUrl: string;
+}
+
 export interface WorkspaceMeeting {
   id: string;
   workspaceId: string;
@@ -169,6 +190,12 @@ export interface WorkspaceMeeting {
   status?: 'scheduled' | 'completed';
   momSummary?: string;
   momFileName?: string;
+  momMimeType?: string;
+  momSizeBytes?: number;
+  hasMomAttachment?: boolean;
+  momSubmittedByUid?: string;
+  momSubmittedByName?: string;
+  momSubmittedAt?: Timestamp | null;
   isDeleted?: boolean;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
@@ -189,6 +216,7 @@ export interface MeetingRequest {
   status: 'pending' | 'approved' | 'rejected';
   reviewedByUid: string;
   reviewedByName?: string;
+  reviewedAt?: Timestamp | null;
   invitedMemberUids?: string[];
   invitedMemberNames?: string[];
   createdAt?: Timestamp | null;
@@ -211,6 +239,8 @@ export interface WorkspaceAnnouncement {
   targetMemberNames?: string[];
   seenByUids?: string[];
   fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number;
   hasInlineAttachment?: boolean;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
@@ -245,6 +275,10 @@ export interface LeaveRequest {
   status: LeaveRequestStatus;
   reviewedByUid: string;
   reviewedByName: string;
+  reviewedAt?: Timestamp | null;
+  cancelledByUid?: string;
+  cancelledByName?: string;
+  cancelledAt?: Timestamp | null;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -264,6 +298,7 @@ export interface MemberJoinRequest {
   status: 'pending' | 'approved' | 'rejected';
   reviewedByUid: string;
   reviewedByName?: string;
+  reviewedAt?: Timestamp | null;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -274,7 +309,17 @@ export interface WorkspaceNotification {
   recipientUid: string;
   senderUid: string;
   teamId: string;
-  type: 'task' | 'meeting' | 'meeting_request' | 'announcement' | 'notice' | 'member_request' | 'leave_request' | 'security' | 'system';
+  type:
+    | 'task'
+    | 'task_deadline'
+    | 'meeting'
+    | 'meeting_request'
+    | 'announcement'
+    | 'notice'
+    | 'member_request'
+    | 'leave_request'
+    | 'security'
+    | 'system';
   title: string;
   body: string;
   referenceId: string;
@@ -292,15 +337,58 @@ export const ROLE_LABELS: Record<MemberRole, string> = {
   member: 'Member',
 };
 
+export const ROLE_RANK: Record<MemberRole, number> = {
+  owner: 0,
+  admin: 1,
+  core: 2,
+  team_head: 3,
+  leader: 4,
+  member: 5,
+};
+
+export function memberUidOf(m: WorkspaceMembership | null | undefined): string {
+  if (!m) return '';
+  return (m.uid || m.id || '').trim();
+}
+
 export function memberTeamIds(m: WorkspaceMembership | null | undefined): string[] {
   if (!m) return [];
-  const list = [...(m.teamIds || []), m.teamId].filter(Boolean);
+  const list = [...(m.teamIds || []), m.teamId]
+    .map((t) => (t || '').trim())
+    .filter((t) => Boolean(t) && t !== 'executive');
   return Array.from(new Set(list));
+}
+
+export function memberTeamPairs(
+  m: WorkspaceMembership | null | undefined,
+  workspaceTeams?: TeamDescriptor[]
+): Array<{ teamId: string; teamName: string; role: MemberRole }> {
+  if (!m) return [];
+  const ids = memberTeamIds(m);
+  const nameById = new Map<string, string>();
+  (workspaceTeams || []).forEach((t) => nameById.set(t.id, t.name));
+  (m.teamIds || []).forEach((tid, idx) => {
+    const nm = m.teamNames?.[idx];
+    if (tid && nm && !nameById.has(tid)) nameById.set(tid, nm);
+  });
+  if (m.teamId && m.teamName && m.teamName.toLowerCase() !== 'organization' && !nameById.has(m.teamId)) {
+    nameById.set(m.teamId, m.teamName);
+  }
+  return ids.map((tid) => ({
+    teamId: tid,
+    teamName:
+      nameById.get(tid) ||
+      tid
+        .replace(/_/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase()),
+    role: roleForTeam(m, tid),
+  }));
 }
 
 export function belongsToTeam(m: WorkspaceMembership | null | undefined, teamId: string): boolean {
   if (!m || !teamId) return false;
-  return memberTeamIds(m).includes(teamId);
+  if (teamId === 'all') return true;
+  return m.teamId === teamId || (m.teamIds || []).includes(teamId);
 }
 
 export function roleForTeam(m: WorkspaceMembership | null | undefined, teamId: string): MemberRole {
@@ -309,6 +397,59 @@ export function roleForTeam(m: WorkspaceMembership | null | undefined, teamId: s
   const scoped = m.teamRoles?.[teamId];
   if (scoped && scoped in ROLE_LABELS) return scoped as MemberRole;
   return m.role;
+}
+
+export function hasMixedTeamRoles(m: WorkspaceMembership | null | undefined): boolean {
+  if (!m) return false;
+  if (m.role === 'owner' || m.role === 'admin' || m.role === 'core') return false;
+  const ids = memberTeamIds(m);
+  if (ids.length <= 1) return false;
+  return new Set(ids.map((tid) => roleForTeam(m, tid))).size > 1;
+}
+
+export function memberHeadTeamIds(m: WorkspaceMembership | null | undefined): string[] {
+  if (!m) return [];
+  if (m.role === 'owner' || m.role === 'admin' || m.role === 'core') return [];
+  return memberTeamIds(m).filter((tid) => roleForTeam(m, tid) === 'team_head');
+}
+
+export function memberLeaderTeamIds(m: WorkspaceMembership | null | undefined): string[] {
+  if (!m) return [];
+  if (m.role === 'owner' || m.role === 'admin' || m.role === 'core') return [];
+  return memberTeamIds(m).filter((tid) => roleForTeam(m, tid) === 'leader');
+}
+
+export function memberPhotoSrc(photoBase64?: string | null): string | null {
+  const raw = (photoBase64 || '').trim();
+  if (!raw || raw.length < 16) return null;
+  if (raw.startsWith('data:image/')) return raw;
+  return `data:image/jpeg;base64,${raw}`;
+}
+
+export function isLeaveActiveOnDate(leave: LeaveRequest, dateKey: string): boolean {
+  return (
+    leave.status === 'approved' &&
+    Boolean(leave.startDateKey) &&
+    Boolean(leave.endDateKey) &&
+    leave.startDateKey <= dateKey &&
+    leave.endDateKey >= dateKey
+  );
+}
+
+export function getActiveLeaveForMember(
+  uid: string,
+  leaveRequests: LeaveRequest[],
+  dateKey = todayDateKey()
+): LeaveRequest | undefined {
+  if (!uid) return undefined;
+  return leaveRequests.find((l) => l.uid === uid && isLeaveActiveOnDate(l, dateKey));
+}
+
+export function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export function isTechPersonnel(m: WorkspaceMembership | null | undefined, sys: SystemConfig | null): boolean {

@@ -108,12 +108,12 @@ class BackgroundNotificationSyncWorker(
                 return@runCatching Result.success()
             }
 
-            // Single-field query ONLY — avoids composite index requirement that previously broke closed-app polling
+            // Single-field query ONLY — capped at 15 docs to protect Spark daily read quota
             val snap = db.collection("workspaces")
                 .document(workspaceId)
                 .collection("notifications")
                 .whereEqualTo("recipientUid", currentUid)
-                .limit(60)
+                .limit(15)
                 .get()
                 .await()
 
@@ -151,8 +151,17 @@ class BackgroundNotificationSyncWorker(
             }
             Result.success()
         }.getOrElse { err ->
-            Log.w("AermBgWorker", "Fallback sync deferred: ${err.localizedMessage}")
-            Result.retry()
+            val msg = err.localizedMessage.orEmpty()
+            Log.w("AermBgWorker", "Fallback sync deferred: $msg")
+            if (msg.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ||
+                msg.contains("Quota exceeded", ignoreCase = true) ||
+                msg.contains("PERMISSION_DENIED", ignoreCase = true)
+            ) {
+                // Never trigger exponential retry storms when quota is exhausted
+                Result.success()
+            } else {
+                Result.retry()
+            }
         }
     }
 }

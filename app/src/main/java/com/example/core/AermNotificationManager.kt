@@ -272,14 +272,16 @@ object AermNotificationManager {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
+        // FCM delivers instant closed-app notifications at zero Firestore reads;
+        // keep periodic WorkManager fallback lightweight (6h) to protect Spark quota.
         val request = PeriodicWorkRequestBuilder<BackgroundNotificationSyncWorker>(
-            15L, TimeUnit.MINUTES
+            6L, TimeUnit.HOURS
         )
             .setConstraints(constraints)
             .build()
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
             UNIQUE_BG_SYNC,
-            ExistingPeriodicWorkPolicy.KEEP,
+            ExistingPeriodicWorkPolicy.UPDATE,
             request
         )
     }

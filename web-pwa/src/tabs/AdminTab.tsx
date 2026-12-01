@@ -1,5 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  CalendarOff,
+  Check,
+  ChevronRight,
   Copy,
   Download,
   Edit3,
@@ -27,17 +30,31 @@ import {
   updateSystemOtaAndPush,
 } from '../lib/repository';
 import {
+  belongsToTeam,
   DESIGNATED_OWNER_EMAIL,
   formatTimestamp,
+  getActiveLeaveForMember,
+  memberTeamPairs,
+  memberUidOf,
   ROLE_LABELS,
+  ROLE_RANK,
+  todayDateKey,
   type AccountStatus,
   type MemberRole,
   type WorkspaceMembership,
 } from '../types/aerm';
+import { MemberAvatar } from '../components/MemberAvatar';
+import { MemberProfileModal } from '../components/MemberProfileModal';
+import { TeamDetailModal } from '../components/TeamDetailModal';
 
-type AdminSubTab = 'teams' | 'directory' | 'invites' | 'system';
+export type AdminSubTab = 'teams' | 'directory' | 'invites' | 'system';
 
-export const AdminTab: React.FC = () => {
+interface AdminTabProps {
+  initialSubTab?: AdminSubTab | null;
+  onClearInitial?: () => void;
+}
+
+export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitial }) => {
   const {
     myMembership,
     isOwner,
@@ -45,7 +62,9 @@ export const AdminTab: React.FC = () => {
     isTech,
     workspaceMeta,
     teams,
+    departments,
     memberships,
+    leaveRequests,
     memberSlots,
     memberRequests,
     systemConfig,
@@ -55,6 +74,10 @@ export const AdminTab: React.FC = () => {
   const defaultTab: AdminSubTab = isAdminOrOwner ? 'directory' : 'system';
   const [subTab, setSubTab] = useState<AdminSubTab>(defaultTab);
 
+  // Modals for clickable Teams & Members
+  const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
+  const [selectedMember, setSelectedMember] = useState<WorkspaceMembership | null>(null);
+
   // Teams state
   const [newTeamName, setNewTeamName] = useState('');
   const [savingTeams, setSavingTeams] = useState(false);
@@ -63,7 +86,8 @@ export const AdminTab: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [editingMember, setEditingMember] = useState<WorkspaceMembership | null>(null);
   const [editRole, setEditRole] = useState<MemberRole>('member');
-  const [editTeamId, setEditTeamId] = useState('');
+  const [editTeamIds, setEditTeamIds] = useState<string[]>([]);
+  const [editTeamRoles, setEditTeamRoles] = useState<Record<string, MemberRole>>({});
   const [editDesignation, setEditDesignation] = useState('');
   const [savingMember, setSavingMember] = useState(false);
 
@@ -84,14 +108,25 @@ export const AdminTab: React.FC = () => {
   const [pushUrl, setPushUrl] = useState(
     systemConfig?.pushApiBaseUrl || (typeof window !== 'undefined' ? window.location.origin : '')
   );
-  const [verName, setVerName] = useState(systemConfig?.latestVersionName || '1.8');
-  const [verCode, setVerCode] = useState(String(systemConfig?.latestVersionCode || 10));
+  const [verName, setVerName] = useState(systemConfig?.latestVersionName || '1.9');
+  const [verCode, setVerCode] = useState(String(systemConfig?.latestVersionCode || 11));
   const [minVerCode, setMinVerCode] = useState(String(systemConfig?.minSupportedVersionCode || 1));
   const [mandatoryUpd, setMandatoryUpd] = useState(Boolean(systemConfig?.mandatoryUpdate));
   const [apkUrl, setApkUrl] = useState(systemConfig?.apkDownloadUrl || '');
   const [relNotes, setRelNotes] = useState(systemConfig?.releaseNotes || '');
   const [savingOta, setSavingOta] = useState(false);
   const [exporting, setExporting] = useState(false);
+
+  const todayKey = todayDateKey();
+
+  useEffect(() => {
+    if (initialSubTab) {
+      if (isAdminOrOwner || initialSubTab === 'system') {
+        setSubTab(initialSubTab);
+      }
+      onClearInitial?.();
+    }
+  }, [initialSubTab, isAdminOrOwner, onClearInitial]);
 
   const filteredMembers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -101,6 +136,8 @@ export const AdminTab: React.FC = () => {
         m.displayName.toLowerCase().includes(q) ||
         m.email.toLowerCase().includes(q) ||
         m.teamName.toLowerCase().includes(q) ||
+        (m.teamNames || []).some((tn) => tn.toLowerCase().includes(q)) ||
+        (m.designation || '').toLowerCase().includes(q) ||
         m.memberIdDisplay.toLowerCase().includes(q)
     );
   }, [memberships, searchQuery]);
@@ -114,6 +151,53 @@ export const AdminTab: React.FC = () => {
     () => memberRequests.filter((r) => r.status === 'pending'),
     [memberRequests]
   );
+
+  const openEditMember = (m: WorkspaceMembership) => {
+    setEditingMember(m);
+    setEditRole(m.role);
+    setEditDesignation(m.designation || '');
+
+    const pairs = memberTeamPairs(m, teams);
+    const ids = pairs.length > 0 ? pairs.map((p) => p.teamId) : [m.teamId || teams[0]?.id || 'executive'];
+    const rolesMap: Record<string, MemberRole> = {};
+    pairs.forEach((p) => {
+      rolesMap[p.teamId] =
+        p.role === 'team_head' || p.role === 'leader' || p.role === 'member'
+          ? p.role
+          : 'member';
+    });
+    ids.forEach((tid) => {
+      if (!rolesMap[tid]) {
+        rolesMap[tid] =
+          m.role === 'team_head' || m.role === 'leader' || m.role === 'member'
+            ? m.role
+            : 'member';
+      }
+    });
+
+    setEditTeamIds(ids);
+    setEditTeamRoles(rolesMap);
+  };
+
+  const toggleEditTeam = (teamId: string) => {
+    setEditTeamIds((prev) => {
+      if (prev.includes(teamId)) {
+        if (prev.length <= 1) return prev; // Keep at least 1 team assigned
+        return prev.filter((id) => id !== teamId);
+      }
+      setEditTeamRoles((rolesPrev) => ({
+        ...rolesPrev,
+        [teamId]:
+          rolesPrev[teamId] ||
+          (editRole === 'team_head' || editRole === 'leader' || editRole === 'member'
+            ? editRole
+            : 'member'),
+      }));
+      return [...prev, teamId];
+    });
+  };
+
+  const isEditOrgWide = editRole === 'owner' || editRole === 'admin' || editRole === 'core';
 
   const handleAddTeam = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -172,7 +256,7 @@ export const AdminTab: React.FC = () => {
       return;
     }
     try {
-      await updateMemberAccountStatus(member.uid, status);
+      await updateMemberAccountStatus(memberUidOf(member), status);
       showToast(`${member.displayName} is now ${status.toUpperCase()}.`);
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : 'Failed to update status.', true);
@@ -182,14 +266,37 @@ export const AdminTab: React.FC = () => {
   const handleSaveEditMember = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingMember) return;
-    const pickedTeam = teams.find((t) => t.id === editTeamId) || teams[0];
+    const finalIds = editTeamIds.length > 0 ? editTeamIds : [teams[0]?.id || editingMember.teamId];
+    const finalNames = finalIds.map(
+      (id) => teams.find((t) => t.id === id)?.name || editingMember.teamName || id
+    );
+
+    const scopedRoles: Record<string, MemberRole> = {};
+    let computedTopRole: MemberRole = editRole;
+    if (!isEditOrgWide) {
+      finalIds.forEach((tid) => {
+        const picked = editTeamRoles[tid];
+        scopedRoles[tid] =
+          picked === 'team_head' || picked === 'leader' || picked === 'member'
+            ? picked
+            : editRole;
+      });
+      const sorted = Object.values(scopedRoles).sort(
+        (a, b) => (ROLE_RANK[a] ?? 9) - (ROLE_RANK[b] ?? 9)
+      );
+      if (sorted.length > 0) computedTopRole = sorted[0];
+    }
+
     setSavingMember(true);
     try {
       await updateMemberRoleAndTeam({
         member: editingMember,
-        role: editRole,
-        teamId: pickedTeam?.id || editingMember.teamId,
-        teamName: pickedTeam?.name || editingMember.teamName,
+        role: computedTopRole,
+        teamId: finalIds[0],
+        teamName: finalNames[0],
+        teamIds: finalIds,
+        teamNames: finalNames,
+        teamRoles: isEditOrgWide ? {} : scopedRoles,
         designation: editDesignation,
       });
       showToast(`Updated ${editingMember.displayName}.`);
@@ -248,7 +355,7 @@ export const AdminTab: React.FC = () => {
       await updateSystemOtaAndPush({
         pushApiBaseUrl: pushUrl,
         latestVersionName: verName,
-        latestVersionCode: Number(verCode) || 10,
+        latestVersionCode: Number(verCode) || 11,
         minSupportedVersionCode: Number(minVerCode) || 1,
         mandatoryUpdate: mandatoryUpd,
         apkDownloadUrl: apkUrl,
@@ -281,9 +388,14 @@ export const AdminTab: React.FC = () => {
     }
   };
 
-  const tabs: Array<{ id: AdminSubTab; label: string; icon: React.ComponentType<{ className?: string }>; visible: boolean }> = [
+  const tabs: Array<{
+    id: AdminSubTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    visible: boolean;
+  }> = [
     { id: 'teams', label: `Teams (${teams.length})`, icon: Layers, visible: isAdminOrOwner },
-    { id: 'directory', label: 'Directory', icon: Users, visible: isAdminOrOwner },
+    { id: 'directory', label: 'Members', icon: Users, visible: isAdminOrOwner },
     { id: 'invites', label: `Invites (${unclaimedSlots.length})`, icon: KeyRound, visible: isAdminOrOwner },
     { id: 'system', label: 'System', icon: Settings, visible: isAdminOrOwner || isTech },
   ];
@@ -297,9 +409,9 @@ export const AdminTab: React.FC = () => {
         </div>
         <p className="text-xs text-[var(--ink-secondary)] mt-1">
           {isOwner
-            ? 'Owner privileges: Active / Inactive / Suspend accounts, Teams, Invites, Maintenance, OTA & Instant Push.'
+            ? 'Owner privileges: Active / Inactive / Suspend accounts, Teams & Departments, Multi-Team Roles, Invites, Maintenance & Push.'
             : isAdminOrOwner
-            ? 'Admin privileges: Teams, Member Active/Inactive controls, Invites, OTA & Instant Push.'
+            ? 'Admin privileges: Teams & Departments, Member Active/Inactive controls, Multi-Team Roles, Invites & Push.'
             : 'Tech Personnel privileges: Maintenance Mode & workspace diagnostics.'}
         </p>
       </div>
@@ -314,6 +426,7 @@ export const AdminTab: React.FC = () => {
             return (
               <button
                 key={t.id}
+                type="button"
                 onClick={() => setSubTab(t.id)}
                 className={`flex-1 min-w-[90px] flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-xs font-semibold transition ${
                   active
@@ -328,13 +441,13 @@ export const AdminTab: React.FC = () => {
           })}
       </div>
 
-      {/* 1. TEAMS */}
+      {/* 1. TEAMS & DEPARTMENTS (Clickable to open TeamDetailModal) */}
       {subTab === 'teams' && isAdminOrOwner && (
         <div className="space-y-4">
           <form onSubmit={handleAddTeam} className="aerm-card p-4 flex flex-col sm:flex-row gap-2.5">
             <input
               className="aerm-input flex-1"
-              placeholder="New Team Name (e.g. Design Studio)"
+              placeholder="New Team / Department Name (e.g. Design Studio)"
               value={newTeamName}
               onChange={(e) => setNewTeamName(e.target.value)}
               required
@@ -347,20 +460,39 @@ export const AdminTab: React.FC = () => {
 
           <div className="aerm-card divide-y divide-[var(--border)]">
             {teams.map((t) => {
-              const count = memberships.filter((m) => m.teamId === t.id || m.teamIds?.includes(t.id)).length;
+              const teamMembers = memberships.filter((m) => belongsToTeam(m, t.id));
+              const dept = departments.find((d) => d.teamId === t.id || d.id === t.id);
+
               return (
-                <div key={t.id} className="p-4 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-sm font-bold">{t.name}</div>
-                    <div className="text-xs text-[var(--ink-secondary)] font-mono-aerm">
-                      {t.id} • {count} member{count === 1 ? '' : 's'}
-                    </div>
-                  </div>
+                <div
+                  key={t.id}
+                  className="p-4 flex items-center justify-between gap-3 hover:bg-[var(--bg-subtle)]/60 transition"
+                >
                   <button
+                    type="button"
+                    onClick={() => setSelectedTeamId(t.id)}
+                    className="flex-1 min-w-0 text-left flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-sm font-bold flex items-center gap-2">
+                        <span className="truncate">{t.name}</span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--primary-soft)] text-[var(--primary)] shrink-0">
+                          {teamMembers.length} member{teamMembers.length === 1 ? '' : 's'}
+                        </span>
+                      </div>
+                      <div className="text-xs text-[var(--ink-secondary)] truncate">
+                        {dept?.description || 'Tap to view team roster, roles, department guidelines & work'}
+                      </div>
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-[var(--ink-secondary)] shrink-0" />
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => void handleRemoveTeam(t.id)}
                     disabled={savingTeams}
                     aria-label={`Remove ${t.name}`}
-                    className="p-2 rounded-xl text-[var(--ink-secondary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] transition"
+                    className="p-2 rounded-xl text-[var(--ink-secondary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] transition shrink-0"
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
@@ -371,14 +503,14 @@ export const AdminTab: React.FC = () => {
         </div>
       )}
 
-      {/* 2. MEMBER DIRECTORY (Last Seen + Active / Inactive / Suspend) */}
+      {/* 2. MEMBER DIRECTORY (Profile Photos + On Leave + Clickable Profile + Multi-Team Edit) */}
       {subTab === 'directory' && isAdminOrOwner && (
         <div className="space-y-3">
           <div className="relative">
             <Search className="w-4 h-4 text-[var(--ink-secondary)] absolute left-3.5 top-1/2 -translate-y-1/2" />
             <input
               className="aerm-input !pl-10"
-              placeholder="Search by name, email, team, or Member ID..."
+              placeholder="Search by name, email, team, designation, or Member ID..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -386,48 +518,84 @@ export const AdminTab: React.FC = () => {
 
           <div className="space-y-3">
             {filteredMembers.map((m) => {
+              const uid = memberUidOf(m);
               const status: AccountStatus = m.accountStatus || 'active';
               const isTargetOwner =
                 m.role === 'owner' || m.email.toLowerCase() === DESIGNATED_OWNER_EMAIL;
               const statusOptions: AccountStatus[] = isOwner
                 ? ['active', 'inactive', 'suspended']
                 : ['active', 'inactive'];
+              const activeLeave = getActiveLeaveForMember(uid, leaveRequests, todayKey);
+              const pairs = memberTeamPairs(m, teams);
+              const designations = (m.designation || '')
+                .split(/[,/|•]+/)
+                .map((s) => s.trim())
+                .filter(Boolean);
 
               return (
-                <article key={m.uid} className="aerm-card p-4 space-y-3">
+                <article key={uid} className="aerm-card p-4 space-y-3">
                   <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-sm font-bold">{m.displayName}</span>
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--primary-soft)] text-[var(--primary)]">
-                          {ROLE_LABELS[m.role]}
-                        </span>
-                        <span className="font-mono-aerm text-[10px] px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--ink-secondary)]">
-                          {m.memberIdDisplay}
-                        </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMember(m)}
+                      className="flex items-start gap-3 min-w-0 flex-1 text-left group"
+                    >
+                      <MemberAvatar member={m} size="md" onLeave={Boolean(activeLeave)} />
+                      <div className="min-w-0 space-y-1 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-bold group-hover:text-[var(--primary)] transition">
+                            {m.displayName}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--primary-soft)] text-[var(--primary)]">
+                            {ROLE_LABELS[m.role]}
+                          </span>
+                          <span className="font-mono-aerm text-[10px] px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--ink-secondary)]">
+                            {m.memberIdDisplay}
+                          </span>
+                          {activeLeave && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--warning)] text-white">
+                              <CalendarOff className="w-2.5 h-2.5" />
+                              ON LEAVE
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-[var(--ink-secondary)] truncate">{m.email}</div>
+
+                        {/* Team-scoped roles & designations */}
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {pairs.map((p) => (
+                            <span
+                              key={p.teamId}
+                              className="px-2 py-0.5 rounded-lg text-[10px] font-semibold bg-[var(--bg-subtle)] text-[var(--ink)] border border-[var(--border)]"
+                            >
+                              {p.teamName} • {ROLE_LABELS[p.role]}
+                            </span>
+                          ))}
+                          {designations.map((d) => (
+                            <span
+                              key={d}
+                              className="px-2 py-0.5 rounded-lg text-[10px] bg-[var(--primary-soft)]/50 text-[var(--primary)] font-medium"
+                            >
+                              {d}
+                            </span>
+                          ))}
+                        </div>
+
+                        <div className="text-[11px] text-[var(--ink-secondary)]">
+                          Last seen:{' '}
+                          <span className="font-semibold text-[var(--ink)]">
+                            {m.lastSeenAt ? formatTimestamp(m.lastSeenAt) : 'Not recorded yet'}
+                          </span>
+                        </div>
                       </div>
-                      <div className="text-xs text-[var(--ink-secondary)] truncate">{m.email}</div>
-                      <div className="text-xs text-[var(--ink-secondary)]">
-                        {m.teamName} • {m.designation}
-                      </div>
-                      <div className="text-[11px] text-[var(--ink-secondary)]">
-                        Last seen:{' '}
-                        <span className="font-semibold text-[var(--ink)]">
-                          {m.lastSeenAt ? formatTimestamp(m.lastSeenAt) : 'Not recorded yet'}
-                        </span>
-                      </div>
-                    </div>
+                    </button>
 
                     {!isTargetOwner && (
                       <button
-                        onClick={() => {
-                          setEditingMember(m);
-                          setEditRole(m.role);
-                          setEditTeamId(m.teamId);
-                          setEditDesignation(m.designation);
-                        }}
+                        type="button"
+                        onClick={() => openEditMember(m)}
                         aria-label={`Edit ${m.displayName}`}
-                        className="p-2 rounded-xl bg-[var(--bg-subtle)] text-[var(--ink)] hover:border-[var(--primary)] border border-[var(--border)]"
+                        className="p-2 rounded-xl bg-[var(--bg-subtle)] text-[var(--ink)] hover:border-[var(--primary)] border border-[var(--border)] shrink-0"
                       >
                         <Edit3 className="w-4 h-4" />
                       </button>
@@ -448,6 +616,7 @@ export const AdminTab: React.FC = () => {
                         return (
                           <button
                             key={opt}
+                            type="button"
                             onClick={() => void handleStatusChange(m, opt)}
                             className={`py-2 px-2 rounded-xl text-[11px] font-bold capitalize border transition ${
                               selected
@@ -468,7 +637,7 @@ export const AdminTab: React.FC = () => {
         </div>
       )}
 
-      {/* 3. INVITES & MEMBER REQUESTS (Clean, non-overlapping responsive layout) */}
+      {/* 3. INVITES & MEMBER REQUESTS */}
       {subTab === 'invites' && isAdminOrOwner && (
         <div className="space-y-4">
           <form onSubmit={handleCreateSlot} className="aerm-card p-5 space-y-3">
@@ -517,17 +686,19 @@ export const AdminTab: React.FC = () => {
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-semibold mb-1">Designation</label>
+                <label className="block text-xs font-semibold mb-1">Designation(s)</label>
                 <input
                   className="aerm-input"
-                  placeholder="Engineer / Coordinator"
+                  placeholder="Engineer, Coordinator"
                   value={slotDesignation}
                   onChange={(e) => setSlotDesignation(e.target.value)}
                 />
               </div>
             </div>
             <div>
-              <label className="block text-xs font-semibold mb-1">Lock to Google Email (Optional)</label>
+              <label className="block text-xs font-semibold mb-1">
+                Lock to Google Email (Optional)
+              </label>
               <input
                 type="email"
                 className="aerm-input"
@@ -545,7 +716,11 @@ export const AdminTab: React.FC = () => {
               />
               <span>Grant Tech Personnel privileges (Maintenance access)</span>
             </label>
-            <button type="submit" disabled={creatingSlot} className="aerm-btn-primary text-xs w-full sm:w-auto">
+            <button
+              type="submit"
+              disabled={creatingSlot}
+              className="aerm-btn-primary text-xs w-full sm:w-auto"
+            >
               <Plus className="w-4 h-4" />
               {creatingSlot ? 'Creating...' : 'Create Invite Slot'}
             </button>
@@ -554,7 +729,9 @@ export const AdminTab: React.FC = () => {
           {/* Pending Member Join Requests */}
           {pendingJoinReqs.length > 0 && (
             <div className="aerm-card p-5 space-y-3">
-              <h3 className="text-sm font-bold">Pending Join Requests ({pendingJoinReqs.length})</h3>
+              <h3 className="text-sm font-bold">
+                Pending Join Requests ({pendingJoinReqs.length})
+              </h3>
               <div className="space-y-2.5">
                 {pendingJoinReqs.map((req) => (
                   <div key={req.id} className="rounded-xl bg-[var(--bg-subtle)] p-3.5 space-y-2">
@@ -566,6 +743,7 @@ export const AdminTab: React.FC = () => {
                     </div>
                     <div className="flex flex-wrap gap-2">
                       <button
+                        type="button"
                         onClick={async () => {
                           try {
                             await resolveMemberJoinRequest({
@@ -585,6 +763,7 @@ export const AdminTab: React.FC = () => {
                         Approve
                       </button>
                       <button
+                        type="button"
                         onClick={async () => {
                           try {
                             await resolveMemberJoinRequest({
@@ -624,7 +803,9 @@ export const AdminTab: React.FC = () => {
                   >
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex items-center gap-2">
-                        <span className="font-mono-aerm text-sm font-bold">{slot.memberIdDisplay}</span>
+                        <span className="font-mono-aerm text-sm font-bold">
+                          {slot.memberIdDisplay}
+                        </span>
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--primary-soft)] text-[var(--primary)]">
                           {ROLE_LABELS[slot.role]}
                         </span>
@@ -636,6 +817,7 @@ export const AdminTab: React.FC = () => {
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <button
+                        type="button"
                         onClick={() => {
                           void navigator.clipboard?.writeText(slot.memberIdDisplay);
                           showToast(`Copied ${slot.memberIdDisplay}`);
@@ -646,6 +828,7 @@ export const AdminTab: React.FC = () => {
                         Copy
                       </button>
                       <button
+                        type="button"
                         onClick={async () => {
                           if (!window.confirm(`Delete slot ${slot.memberIdDisplay}?`)) return;
                           try {
@@ -669,7 +852,7 @@ export const AdminTab: React.FC = () => {
         </div>
       )}
 
-      {/* 4. SYSTEM CONTROLS (Maintenance = Tech+Owner; Push URL & OTA = Admin+Owner) */}
+      {/* 4. SYSTEM CONTROLS */}
       {subTab === 'system' && (
         <div className="space-y-4">
           {isTech && (
@@ -706,10 +889,12 @@ export const AdminTab: React.FC = () => {
 
           {isAdminOrOwner && (
             <form onSubmit={handleSaveOtaAndPush} className="aerm-card p-5 space-y-3">
-              <h3 className="text-sm font-bold">Instant Push API &amp; Android OTA Controls (Owner &amp; Admin Only)</h3>
+              <h3 className="text-sm font-bold">
+                Instant Push API &amp; Android OTA Controls (Owner &amp; Admin Only)
+              </h3>
               <div>
                 <label className="block text-xs font-semibold mb-1">
-                  Instant Push &amp; Web App URL (Vercel HTTPS URL)
+                  Instant Push &amp; Web App URL (HTTPS URL)
                 </label>
                 <input
                   className="aerm-input font-mono-aerm text-xs"
@@ -717,15 +902,15 @@ export const AdminTab: React.FC = () => {
                   value={pushUrl}
                   onChange={(e) => setPushUrl(e.target.value)}
                 />
-                <p className="text-[11px] text-[var(--ink-secondary)] mt-1">
-                  Used by AERM Android to send instant WhatsApp-style FCM push notifications via{' '}
-                  <span className="font-mono-aerm">/api/send-push</span>.
-                </p>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-semibold mb-1">Latest Version</label>
-                  <input className="aerm-input" value={verName} onChange={(e) => setVerName(e.target.value)} />
+                  <input
+                    className="aerm-input"
+                    value={verName}
+                    onChange={(e) => setVerName(e.target.value)}
+                  />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold mb-1">Version Code</label>
@@ -750,7 +935,7 @@ export const AdminTab: React.FC = () => {
                 <label className="block text-xs font-semibold mb-1">APK / Drive Download URL</label>
                 <input
                   className="aerm-input text-xs"
-                  placeholder="https://github.com/.../AERM-AMS-v1.8.apk"
+                  placeholder="https://github.com/.../AERM-AMS-v1.9.apk"
                   value={apkUrl}
                   onChange={(e) => setApkUrl(e.target.value)}
                 />
@@ -782,9 +967,15 @@ export const AdminTab: React.FC = () => {
             <div className="aerm-card p-5 space-y-3">
               <h3 className="text-sm font-bold">Organization Backup</h3>
               <p className="text-xs text-[var(--ink-secondary)]">
-                Download a complete JSON snapshot of AERM teams, member directory, tasks, meetings, and notices.
+                Download a complete JSON snapshot of AERM teams, member directory, tasks, meetings,
+                and notices.
               </p>
-              <button onClick={() => void handleExportBackup()} disabled={exporting} className="aerm-btn-secondary text-xs">
+              <button
+                type="button"
+                onClick={() => void handleExportBackup()}
+                disabled={exporting}
+                className="aerm-btn-secondary text-xs"
+              >
                 <Download className="w-4 h-4" />
                 {exporting ? 'Exporting...' : 'Export AERM JSON Backup'}
               </button>
@@ -793,56 +984,127 @@ export const AdminTab: React.FC = () => {
         </div>
       )}
 
-      {/* Edit Member Modal */}
+      {/* Edit Member Modal (Multi-Team + Per-Team Scoped Roles + Multiple Designations) */}
       {editingMember && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <form onSubmit={handleSaveEditMember} className="aerm-card max-w-md w-full p-6 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold">Edit {editingMember.displayName}</h3>
-              <button type="button" onClick={() => setEditingMember(null)} className="p-1 text-[var(--ink-secondary)]">
+          <form
+            onSubmit={handleSaveEditMember}
+            className="aerm-card max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <MemberAvatar member={editingMember} size="sm" />
+                <div className="min-w-0">
+                  <h3 className="text-base font-bold truncate">Edit {editingMember.displayName}</h3>
+                  <div className="text-[11px] text-[var(--ink-secondary)] truncate">
+                    {editingMember.memberIdDisplay} • {editingMember.email}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingMember(null)}
+                aria-label="Close modal"
+                className="p-1 text-[var(--ink-secondary)]"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
+
             <div className="space-y-3">
               <div>
-                <label className="block text-xs font-semibold mb-1">Role</label>
+                <label className="block text-xs font-semibold mb-1">Role Scope</label>
                 <select
                   className="aerm-input"
                   value={editRole}
                   onChange={(e) => setEditRole(e.target.value as MemberRole)}
                 >
-                  <option value="member">Member</option>
-                  <option value="leader">Team Leader</option>
-                  <option value="team_head">Team Head</option>
-                  <option value="core">Core</option>
-                  {isOwner && <option value="admin">Admin</option>}
+                  <option value="member">Team-Scoped (Member / Leader / Team Head per team)</option>
+                  <option value="leader">Team Leader (Default)</option>
+                  <option value="team_head">Team Head (Default)</option>
+                  <option value="core">Core (Organization-wide)</option>
+                  {isOwner && <option value="admin">Admin (Organization-wide)</option>}
                 </select>
               </div>
+
               <div>
-                <label className="block text-xs font-semibold mb-1">Primary Team</label>
-                <select
-                  className="aerm-input"
-                  value={editTeamId}
-                  onChange={(e) => setEditTeamId(e.target.value)}
-                >
-                  {teams.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
+                <label className="block text-xs font-semibold mb-1">
+                  Assigned Teams ({editTeamIds.length} selected)
+                </label>
+                <div className="space-y-1.5 max-h-52 overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-2">
+                  {teams.map((t) => {
+                    const selected = editTeamIds.includes(t.id);
+                    const teamRoleVal = editTeamRoles[t.id] || 'member';
+                    return (
+                      <div
+                        key={t.id}
+                        className={`rounded-lg p-2 flex flex-wrap items-center justify-between gap-2 transition ${
+                          selected ? 'bg-[var(--bg-surface)] border border-[var(--primary)]/40' : ''
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggleEditTeam(t.id)}
+                          className="flex items-center gap-2 text-xs font-semibold text-left flex-1 min-w-[140px]"
+                        >
+                          <span
+                            className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                              selected
+                                ? 'bg-[var(--primary)] border-[var(--primary)] text-white'
+                                : 'border-[var(--border)] bg-[var(--bg-surface)]'
+                            }`}
+                          >
+                            {selected && <Check className="w-3 h-3" />}
+                          </span>
+                          <span className="truncate">{t.name}</span>
+                        </button>
+
+                        {selected && !isEditOrgWide && (
+                          <select
+                            className="aerm-input !w-auto !py-1 !px-2 text-[11px]"
+                            value={teamRoleVal}
+                            onChange={(e) =>
+                              setEditTeamRoles((prev) => ({
+                                ...prev,
+                                [t.id]: e.target.value as MemberRole,
+                              }))
+                            }
+                          >
+                            <option value="member">Member</option>
+                            <option value="leader">Team Leader</option>
+                            <option value="team_head">Team Head</option>
+                          </select>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] text-[var(--ink-secondary)] mt-1">
+                  {isEditOrgWide
+                    ? 'Core / Admin applies across all selected teams.'
+                    : 'Set a separate role per team (e.g. Team Head in Tech, Member in Design).'}
+                </p>
               </div>
+
               <div>
-                <label className="block text-xs font-semibold mb-1">Designation</label>
+                <label className="block text-xs font-semibold mb-1">
+                  Designation(s) — separate multiple with commas
+                </label>
                 <input
                   className="aerm-input"
+                  placeholder="e.g. Lead Engineer, Design Coordinator"
                   value={editDesignation}
                   onChange={(e) => setEditDesignation(e.target.value)}
                 />
               </div>
             </div>
+
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setEditingMember(null)} className="aerm-btn-secondary text-xs">
+              <button
+                type="button"
+                onClick={() => setEditingMember(null)}
+                className="aerm-btn-secondary text-xs"
+              >
                 Cancel
               </button>
               <button type="submit" disabled={savingMember} className="aerm-btn-primary text-xs">
@@ -852,6 +1114,26 @@ export const AdminTab: React.FC = () => {
           </form>
         </div>
       )}
+
+      {/* Team Detail Modal */}
+      <TeamDetailModal
+        teamId={selectedTeamId}
+        onClose={() => setSelectedTeamId(null)}
+        onSelectMember={(member) => {
+          setSelectedTeamId(null);
+          setSelectedMember(member);
+        }}
+      />
+
+      {/* Member Profile Modal */}
+      <MemberProfileModal
+        member={selectedMember}
+        onClose={() => setSelectedMember(null)}
+        onOpenTeam={(tid) => {
+          setSelectedMember(null);
+          setSelectedTeamId(tid);
+        }}
+      />
     </div>
   );
 };

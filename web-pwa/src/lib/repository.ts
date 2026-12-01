@@ -6,6 +6,7 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
+  deleteField,
   writeBatch,
   serverTimestamp,
   arrayUnion,
@@ -18,9 +19,11 @@ import {
   WORKSPACE_ID,
   DESIGNATED_OWNER_EMAIL,
   ROLE_LABELS,
+  ROLE_RANK,
   belongsToTeam,
   type AccountStatus,
   type AttendanceStatus,
+  type DownloadedDocument,
   type LeaveRequest,
   type MeetingPlatform,
   type MeetingRequest,
@@ -29,7 +32,6 @@ import {
   type MemberRole,
   type MemberSlot,
   type SystemConfig,
-  type WorkspaceAnnouncement,
   type WorkspaceMeeting,
   type WorkspaceMembership,
   type WorkspaceMeta,
@@ -286,6 +288,214 @@ export async function updateMyDisplayName(displayName: string): Promise<void> {
   });
 }
 
+/**
+ * Compresses an uploaded image file to a crisp 256x256 JPEG base64 string (< 200 KB)
+ * matching Android's `photoBase64` Firestore schema (max 255,000 chars).
+ */
+export async function compressImageFileToBase64(file: File): Promise<string> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('Please choose a valid image file (JPG, PNG, or WebP).');
+  }
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read the selected image.'));
+    reader.readAsDataURL(file);
+  });
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('Could not decode the selected image.'));
+    el.src = dataUrl;
+  });
+
+  const maxSide = 256;
+  const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+  const targetW = Math.max(1, Math.round(img.width * scale));
+  const targetH = Math.max(1, Math.round(img.height * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Image processing is not supported in this browser.');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, targetW, targetH);
+  ctx.drawImage(img, 0, 0, targetW, targetH);
+
+  let quality = 0.82;
+  let encoded = '';
+  while (quality >= 0.35) {
+    const out = canvas.toDataURL('image/jpeg', quality);
+    const commaIdx = out.indexOf(',');
+    encoded = commaIdx >= 0 ? out.slice(commaIdx + 1) : out;
+    if (encoded.length <= 240_000) break;
+    quality -= 0.12;
+  }
+  if (!encoded || encoded.length > 255_000) {
+    throw new Error('Image is too large even after compression. Please pick a smaller image.');
+  }
+  return encoded;
+}
+
+export async function updateMyProfilePhoto(photoBase64: string | null): Promise<void> {
+  const uid = requireUid();
+  const database = requireDb();
+  if (photoBase64 && photoBase64.length > 255_000) {
+    throw new Error('Profile photo exceeds the 255 KB limit.');
+  }
+  const memberRef = doc(database, 'workspaces', WORKSPACE_ID, 'memberships', uid);
+  await updateDoc(memberRef, {
+    photoBase64: photoBase64 ? photoBase64 : deleteField(),
+    updatedAt: serverTimestamp(),
+  });
+  // Keep /users/{uid} synced if it exists
+  const userRef = doc(database, 'users', uid);
+  await updateDoc(userRef, {
+    photoBase64: photoBase64 ? photoBase64 : deleteField(),
+    updatedAt: serverTimestamp(),
+  }).catch(() => {});
+}
+
+// ---------------------------------------------------------------------------
+// Base64 Binary Helpers & Document Downloads (100% compatible with AERM Android)
+// ---------------------------------------------------------------------------
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const chunk = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const cleaned = base64.replace(/\s+/g, '');
+  const binary = atob(cleaned);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function base64ChunksToBlob(chunks: string[], mimeType: string): Blob {
+  const parts: BlobPart[] = chunks
+    .filter((c) => Boolean(c && c.trim()))
+    .map((c) => base64ToUint8Array(c) as unknown as BlobPart);
+  return new Blob(parts, { type: mimeType || 'application/octet-stream' });
+}
+
+async function fileToBase64Chunks(file: File, maxTotalBytes: number, chunkSizeBytes = 512 * 1024): Promise<{
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  chunks: string[];
+}> {
+  if (file.size <= 0) throw new Error('Selected file is empty.');
+  if (file.size > maxTotalBytes) {
+    const mb = Math.round(maxTotalBytes / (1024 * 1024));
+    throw new Error(
+      mb >= 1
+        ? `File is too large (max ${mb} MB).`
+        : `File is too large (max ${Math.round(maxTotalBytes / 1024)} KB).`
+    );
+  }
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += chunkSizeBytes) {
+    const slice = bytes.subarray(offset, Math.min(offset + chunkSizeBytes, bytes.length));
+    chunks.push(uint8ArrayToBase64(slice));
+  }
+  return {
+    fileName: file.name.trim().slice(0, 200) || 'document',
+    mimeType: (file.type || 'application/octet-stream').trim().slice(0, 120),
+    sizeBytes: bytes.length,
+    chunks,
+  };
+}
+
+export function triggerBrowserDownload(documentObj: DownloadedDocument): void {
+  const a = document.createElement('a');
+  a.href = documentObj.blobUrl;
+  a.download = documentObj.fileName || 'document';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+export async function downloadMeetingMomFile(meetingId: string): Promise<DownloadedDocument> {
+  requireUid();
+  const database = requireDb();
+  const momCol = collection(database, 'workspaces', WORKSPACE_ID, 'meetings', meetingId, 'mom');
+  const firstSnap = await getDoc(doc(momCol, 'file'));
+  if (!firstSnap.exists()) {
+    throw new Error('No MOM file document is attached to this meeting yet.');
+  }
+  const firstChunk = String(firstSnap.get('dataBase64') || '');
+  if (!firstChunk) {
+    throw new Error('Attached MOM document is empty.');
+  }
+  const fileName = String(firstSnap.get('fileName') || 'meeting_mom');
+  const mimeType = String(firstSnap.get('mimeType') || 'application/octet-stream');
+  const sizeBytes = Number(firstSnap.get('sizeBytes') || 0);
+  const chunkCount = Math.max(1, Math.min(100, Number(firstSnap.get('chunkCount') || 1)));
+
+  const chunks: string[] = [firstChunk];
+  if (chunkCount > 1) {
+    const indices = Array.from({ length: chunkCount - 1 }, (_, i) => i + 1);
+    for (let i = 0; i < indices.length; i += 5) {
+      const group = indices.slice(i, i + 5);
+      const snaps = await Promise.all(group.map((idx) => getDoc(doc(momCol, `chunk_${idx}`))));
+      snaps.forEach((s) => {
+        const data = String(s.get('dataBase64') || '');
+        if (data) chunks.push(data);
+      });
+    }
+  }
+  const blob = base64ChunksToBlob(chunks, mimeType);
+  const blobUrl = URL.createObjectURL(blob);
+  return { fileName, mimeType, sizeBytes: sizeBytes || blob.size, blob, blobUrl };
+}
+
+export async function downloadAnnouncementAttachment(announcementId: string): Promise<DownloadedDocument> {
+  requireUid();
+  const database = requireDb();
+  const snap = await getDoc(
+    doc(database, 'workspaces', WORKSPACE_ID, 'announcements', announcementId, 'attachment', 'file')
+  );
+  if (!snap.exists()) {
+    throw new Error('No document attachment found on this notice.');
+  }
+  const dataBase64 = String(snap.get('dataBase64') || '');
+  if (!dataBase64) throw new Error('Attachment file is empty.');
+  const fileName = String(snap.get('fileName') || 'notice_attachment');
+  const mimeType = String(snap.get('mimeType') || 'application/octet-stream');
+  const sizeBytes = Number(snap.get('sizeBytes') || 0);
+  const blob = base64ChunksToBlob([dataBase64], mimeType);
+  const blobUrl = URL.createObjectURL(blob);
+  return { fileName, mimeType, sizeBytes: sizeBytes || blob.size, blob, blobUrl };
+}
+
+export async function downloadFeedAttachment(postId: string): Promise<DownloadedDocument> {
+  requireUid();
+  const database = requireDb();
+  const snap = await getDoc(
+    doc(database, 'workspaces', WORKSPACE_ID, 'feedPosts', postId, 'attachment', 'file')
+  );
+  if (!snap.exists()) {
+    throw new Error('No inline document found on this update.');
+  }
+  const dataBase64 = String(snap.get('dataBase64') || '');
+  if (!dataBase64) throw new Error('Attachment file is empty.');
+  const fileName = String(snap.get('fileName') || 'attachment');
+  const mimeType = String(snap.get('mimeType') || 'application/octet-stream');
+  const sizeBytes = Number(snap.get('sizeBytes') || 0);
+  const blob = base64ChunksToBlob([dataBase64], mimeType);
+  const blobUrl = URL.createObjectURL(blob);
+  return { fileName, mimeType, sizeBytes: sizeBytes || blob.size, blob, blobUrl };
+}
+
 export async function loadPrivatePii(memberUid: string): Promise<MemberPrivatePii | null> {
   const snap = await getDoc(
     doc(requireDb(), 'workspaces', WORKSPACE_ID, 'memberships', memberUid, 'private', 'pii')
@@ -488,8 +698,10 @@ export async function toggleTaskCheckpoint(task: WorkspaceTask, index: number): 
     const snap = await tx.get(taskRef);
     if (!snap.exists()) throw new Error('Task not found.');
     const cur = snap.data() as WorkspaceTask;
-    const flags = [...(cur.checkpointDoneFlags || [])];
-    if (index < 0 || index >= flags.length) return;
+    const titles = Array.isArray(cur.checkpointTitles) ? cur.checkpointTitles : [];
+    const expectedLen = Math.max(titles.length, (cur.checkpointDoneFlags || []).length);
+    if (index < 0 || index >= expectedLen) return;
+    const flags = Array.from({ length: expectedLen }, (_, i) => Boolean(cur.checkpointDoneFlags?.[i]));
     flags[index] = !flags[index];
     const doneCount = flags.filter(Boolean).length;
     const status = doneCount === 0 ? 'not_started' : doneCount === flags.length ? 'completed' : 'ongoing';
@@ -522,12 +734,28 @@ export async function createAnnouncementOrNotice(params: {
   authorRole: MemberRole;
   memberships: WorkspaceMembership[];
   sysConfig: SystemConfig | null;
+  attachmentFile?: File | null;
 }): Promise<string> {
   const uid = requireUid();
   const database = requireDb();
   const annId = randomId(params.isPriorityNotice ? 'pnotice' : 'ann');
   const ownerUid = await resolveOwnerUid(params.sysConfig);
   const nonSuspended = params.memberships.filter((m) => (m.accountStatus || 'active') !== 'suspended');
+
+  let preparedAttachment: { fileName: string; mimeType: string; sizeBytes: number; base64: string } | null = null;
+  if (params.attachmentFile) {
+    const prepared = await fileToBase64Chunks(params.attachmentFile, 680_000, 700_000);
+    if (prepared.chunks[0] && prepared.chunks[0].length <= 940_000) {
+      preparedAttachment = {
+        fileName: prepared.fileName,
+        mimeType: prepared.mimeType,
+        sizeBytes: prepared.sizeBytes,
+        base64: prepared.chunks[0],
+      };
+    } else {
+      throw new Error('Notice attachment must be under 680 KB.');
+    }
+  }
 
   const payload: Record<string, unknown> = {
     workspaceId: WORKSPACE_ID,
@@ -581,6 +809,23 @@ export async function createAnnouncementOrNotice(params: {
   const notifBody = `By ${params.authorName}: ${params.body.trim().slice(0, 160)}`.slice(0, 600);
 
   const batch = writeBatch(database);
+  if (preparedAttachment) {
+    payload.fileName = preparedAttachment.fileName;
+    payload.mimeType = preparedAttachment.mimeType;
+    payload.sizeBytes = preparedAttachment.sizeBytes;
+    payload.hasInlineAttachment = true;
+    batch.set(doc(database, 'workspaces', WORKSPACE_ID, 'announcements', annId, 'attachment', 'file'), {
+      workspaceId: WORKSPACE_ID,
+      postId: annId,
+      authorUid: uid,
+      fileName: preparedAttachment.fileName,
+      mimeType: preparedAttachment.mimeType,
+      sizeBytes: preparedAttachment.sizeBytes,
+      dataBase64: preparedAttachment.base64,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
   batch.set(doc(database, 'workspaces', WORKSPACE_ID, 'announcements', annId), payload);
   finalNotifUids.forEach((recipientUid) => {
     const m = nonSuspended.find((item) => item.uid === recipientUid);
@@ -628,7 +873,7 @@ export async function deleteAnnouncement(announcementId: string): Promise<void> 
 }
 
 // ---------------------------------------------------------------------------
-// Live Stream Feed Posts
+// Live Stream Feed Posts (with optional inline file attachment)
 // ---------------------------------------------------------------------------
 export async function createFeedPost(params: {
   caption: string;
@@ -639,11 +884,52 @@ export async function createFeedPost(params: {
   fileName: string;
   driveWebUrl: string;
   memberships: WorkspaceMembership[];
+  attachmentFile?: File | null;
 }): Promise<string> {
   const uid = requireUid();
+  const database = requireDb();
   const postId = randomId('post');
   const viewers = Array.from(new Set([...params.memberships.map((m) => m.uid), uid])).slice(0, 200);
-  await setDoc(doc(requireDb(), 'workspaces', WORKSPACE_ID, 'feedPosts', postId), {
+
+  if (params.attachmentFile) {
+    const prepared = await fileToBase64Chunks(params.attachmentFile, 680_000, 700_000);
+    if (!prepared.chunks[0] || prepared.chunks[0].length > 940_000) {
+      throw new Error('Attachment must be under 680 KB.');
+    }
+    const batch = writeBatch(database);
+    batch.set(doc(database, 'workspaces', WORKSPACE_ID, 'feedPosts', postId), {
+      workspaceId: WORKSPACE_ID,
+      authorUid: uid,
+      authorName: params.authorName.trim().slice(0, 100) || 'Member',
+      teamId: params.teamId || 'executive',
+      teamName: params.teamName || 'Organization',
+      caption: params.caption.trim().slice(0, 1000),
+      fileName: prepared.fileName,
+      mimeType: prepared.mimeType,
+      sizeBytes: prepared.sizeBytes,
+      driveFileId: `inline_${postId}`,
+      driveWebUrl: `aerm://attachment/${postId}`,
+      storageOwnerEmail: params.authorEmail.trim().slice(0, 120) || DESIGNATED_OWNER_EMAIL,
+      allowedViewerUids: viewers,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(database, 'workspaces', WORKSPACE_ID, 'feedPosts', postId, 'attachment', 'file'), {
+      workspaceId: WORKSPACE_ID,
+      postId,
+      authorUid: uid,
+      fileName: prepared.fileName,
+      mimeType: prepared.mimeType,
+      sizeBytes: prepared.sizeBytes,
+      dataBase64: prepared.chunks[0],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return postId;
+  }
+
+  await setDoc(doc(database, 'workspaces', WORKSPACE_ID, 'feedPosts', postId), {
     workspaceId: WORKSPACE_ID,
     authorUid: uid,
     authorName: params.authorName.trim().slice(0, 100) || 'Member',
@@ -664,7 +950,7 @@ export async function createFeedPost(params: {
 }
 
 // ---------------------------------------------------------------------------
-// Meetings & Meeting Requests (Owner always notified + Instant Push)
+// Meetings & Meeting Requests (Multi-Team + Chunked MOM + Instant Push)
 // ---------------------------------------------------------------------------
 export async function scheduleMeeting(params: {
   subject: string;
@@ -672,9 +958,11 @@ export async function scheduleMeeting(params: {
   platform: MeetingPlatform;
   meetingLink: string;
   scheduledAtEpochMs: number;
-  scope: 'all_teams' | 'specific_team' | 'individual';
+  scope: 'all_teams' | 'specific_team' | 'multi_team' | 'individual';
   targetTeamId: string;
   targetTeamName: string;
+  targetTeamIds?: string[];
+  targetTeamNames?: string[];
   invitedMemberUids: string[];
   invitedMemberNames: string[];
   organizerName: string;
@@ -688,23 +976,61 @@ export async function scheduleMeeting(params: {
   const ownerUid = await resolveOwnerUid(params.sysConfig);
   const nonSuspended = params.memberships.filter((m) => (m.accountStatus || 'active') !== 'suspended');
 
+  const cleanMultiIds = Array.from(
+    new Set((params.targetTeamIds || []).map((t) => t.trim()).filter((t) => t && t !== 'all' && t !== 'executive'))
+  ).slice(0, 30);
+  const cleanMultiNames = (params.targetTeamNames || []).map((n) => n.trim()).filter(Boolean).slice(0, 30);
+
+  const effectiveScope: 'all_teams' | 'specific_team' | 'multi_team' | 'individual' =
+    params.scope === 'multi_team'
+      ? cleanMultiIds.length > 1
+        ? 'multi_team'
+        : cleanMultiIds.length === 1
+        ? 'specific_team'
+        : 'individual'
+      : params.scope;
+
+  const targetTeamId =
+    effectiveScope === 'all_teams'
+      ? 'all'
+      : effectiveScope === 'multi_team'
+      ? 'multi'
+      : effectiveScope === 'individual'
+      ? 'individual'
+      : cleanMultiIds[0] || params.targetTeamId;
+
+  const finalTeamIds =
+    effectiveScope === 'multi_team'
+      ? cleanMultiIds
+      : effectiveScope === 'specific_team'
+      ? [targetTeamId]
+      : [];
+  const finalTeamNames =
+    effectiveScope === 'multi_team'
+      ? cleanMultiNames
+      : effectiveScope === 'specific_team'
+      ? [cleanMultiNames[0] || params.targetTeamName]
+      : [];
+
   const targetMembers =
-    params.scope === 'all_teams'
+    effectiveScope === 'all_teams'
       ? nonSuspended
-      : params.scope === 'specific_team'
-      ? nonSuspended.filter((m) => belongsToTeam(m, params.targetTeamId))
+      : effectiveScope === 'multi_team'
+      ? nonSuspended.filter((m) => finalTeamIds.some((tid) => belongsToTeam(m, tid)))
+      : effectiveScope === 'specific_team'
+      ? nonSuspended.filter((m) => belongsToTeam(m, targetTeamId))
       : nonSuspended.filter((m) => params.invitedMemberUids.includes(m.uid));
 
   const viewers = Array.from(
     new Set([...targetMembers.map((m) => m.uid), ...params.invitedMemberUids, ...params.workspaceAdminUids, uid])
   ).slice(0, 200);
 
-  const targetTeamId =
-    params.scope === 'all_teams'
-      ? 'all'
-      : params.scope === 'individual'
-      ? 'individual'
-      : params.targetTeamId;
+  const resolvedTeamLabel =
+    effectiveScope === 'all_teams'
+      ? 'All Teams'
+      : effectiveScope === 'multi_team'
+      ? finalTeamNames.join(', ').slice(0, 160) || `${finalTeamIds.length} Teams`
+      : params.targetTeamName.trim().slice(0, 160) || 'Team';
 
   const batch = writeBatch(database);
   batch.set(doc(database, 'workspaces', WORKSPACE_ID, 'meetings', meetingId), {
@@ -716,11 +1042,11 @@ export async function scheduleMeeting(params: {
     scheduledAtEpochMs: Math.max(0, Math.floor(params.scheduledAtEpochMs)),
     organizerUid: uid,
     organizerName: params.organizerName.trim().slice(0, 100) || 'Organizer',
-    scope: params.scope,
+    scope: effectiveScope,
     targetTeamId,
-    targetTeamName: params.targetTeamName.trim().slice(0, 160) || 'All Teams',
-    targetTeamIds: params.scope === 'specific_team' ? [params.targetTeamId] : [],
-    targetTeamNames: params.scope === 'specific_team' ? [params.targetTeamName] : [],
+    targetTeamName: resolvedTeamLabel,
+    targetTeamIds: finalTeamIds,
+    targetTeamNames: finalTeamNames,
     invitedMemberUids: params.invitedMemberUids.slice(0, 100),
     invitedMemberNames: params.invitedMemberNames.slice(0, 100),
     allowedViewerUids: viewers,
@@ -737,7 +1063,7 @@ export async function scheduleMeeting(params: {
   ).slice(0, 450);
 
   const notifTitle = `Meeting: ${params.subject.trim()}`.slice(0, 140);
-  const notifBody = `Scheduled by ${params.organizerName} (${params.targetTeamName}).`.slice(0, 600);
+  const notifBody = `Scheduled by ${params.organizerName} (${resolvedTeamLabel}).`.slice(0, 600);
   notifUids.forEach((recipientUid) => {
     const m = nonSuspended.find((x) => x.uid === recipientUid);
     const notifId = `meet_${meetingId}_${recipientUid}`.slice(0, 128);
@@ -745,7 +1071,7 @@ export async function scheduleMeeting(params: {
       workspaceId: WORKSPACE_ID,
       recipientUid,
       senderUid: uid,
-      teamId: params.scope === 'specific_team' ? params.targetTeamId : m?.teamId || 'all',
+      teamId: effectiveScope === 'specific_team' ? targetTeamId : m?.teamId || 'all',
       type: 'meeting',
       title: notifTitle,
       body: notifBody,
@@ -768,13 +1094,88 @@ export async function scheduleMeeting(params: {
   return meetingId;
 }
 
-export async function saveMeetingMom(meeting: WorkspaceMeeting, momSummary: string, actorName: string): Promise<void> {
+export async function saveMeetingMom(
+  meeting: WorkspaceMeeting,
+  momSummary: string,
+  actorName: string,
+  file?: File | null
+): Promise<void> {
   const uid = requireUid();
-  await updateDoc(doc(requireDb(), 'workspaces', WORKSPACE_ID, 'meetings', meeting.id), {
+  const database = requireDb();
+  const cleanSummary = momSummary.trim().slice(0, 4000);
+  const cleanActor = actorName.trim().slice(0, 100) || 'Organizer';
+
+  const meetingRef = doc(database, 'workspaces', WORKSPACE_ID, 'meetings', meeting.id);
+  const momCol = collection(database, 'workspaces', WORKSPACE_ID, 'meetings', meeting.id, 'mom');
+
+  if (file) {
+    const prepared = await fileToBase64Chunks(file, 25 * 1024 * 1024, 512 * 1024);
+    const totalChunks = prepared.chunks.length;
+
+    // Write additional chunks first (groups of 5 to stay well under Firestore 10 MiB batch cap)
+    if (totalChunks > 1) {
+      const extraIndices = Array.from({ length: totalChunks - 1 }, (_, i) => i + 1);
+      for (let i = 0; i < extraIndices.length; i += 5) {
+        const group = extraIndices.slice(i, i + 5);
+        const chunkBatch = writeBatch(database);
+        group.forEach((idx) => {
+          chunkBatch.set(doc(momCol, `chunk_${idx}`), {
+            workspaceId: WORKSPACE_ID,
+            postId: meeting.id,
+            authorUid: uid,
+            fileName: prepared.fileName,
+            mimeType: prepared.mimeType,
+            sizeBytes: prepared.sizeBytes,
+            dataBase64: prepared.chunks[idx],
+            chunkCount: totalChunks,
+            chunkIndex: idx,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        });
+        await chunkBatch.commit();
+      }
+    }
+
+    const batch = writeBatch(database);
+    batch.update(meetingRef, {
+      status: 'completed',
+      momSummary: cleanSummary,
+      momFileName: prepared.fileName,
+      momMimeType: prepared.mimeType,
+      momSizeBytes: prepared.sizeBytes,
+      hasMomAttachment: true,
+      momSubmittedByUid: uid,
+      momSubmittedByName: cleanActor,
+      momSubmittedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(momCol, 'file'), {
+      workspaceId: WORKSPACE_ID,
+      postId: meeting.id,
+      authorUid: uid,
+      fileName: prepared.fileName,
+      mimeType: prepared.mimeType,
+      sizeBytes: prepared.sizeBytes,
+      dataBase64: prepared.chunks[0],
+      chunkCount: totalChunks,
+      chunkIndex: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return;
+  }
+
+  if (!cleanSummary && !meeting.hasMomAttachment) {
+    throw new Error('Attach a MOM file or enter MOM notes before saving.');
+  }
+
+  await updateDoc(meetingRef, {
     status: 'completed',
-    momSummary: momSummary.trim().slice(0, 4000),
+    momSummary: cleanSummary,
     momSubmittedByUid: uid,
-    momSubmittedByName: actorName.trim().slice(0, 100),
+    momSubmittedByName: cleanActor,
     momSubmittedAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -1056,11 +1457,46 @@ export async function resolveLeaveRequest(params: {
   void dispatchWebPush({ recipientUids: targets, title, body, type: 'leave_request', referenceId: params.request.id });
 }
 
+export async function cancelLeaveRequest(requestId: string, actorName: string): Promise<void> {
+  const uid = requireUid();
+  await updateDoc(doc(requireDb(), 'workspaces', WORKSPACE_ID, 'leaveRequests', requestId), {
+    status: 'cancelled',
+    cancelledByUid: uid,
+    cancelledByName: actorName.trim().slice(0, 100) || 'Member',
+    cancelledAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
 // ---------------------------------------------------------------------------
-// Admin Console Operations (Teams, Account Status, Invites, System Controls)
+// Department Guidelines & Admin Console Operations
 // ---------------------------------------------------------------------------
+export async function upsertDepartmentInfo(params: {
+  teamId: string;
+  teamName: string;
+  description: string;
+  guidelines: string;
+  updatedByName: string;
+}): Promise<void> {
+  const uid = requireUid();
+  const database = requireDb();
+  const ref = doc(database, 'workspaces', WORKSPACE_ID, 'departments', params.teamId);
+  const existing = await getDoc(ref).catch(() => null);
+  await setDoc(ref, {
+    workspaceId: WORKSPACE_ID,
+    teamId: params.teamId.trim().slice(0, 60),
+    teamName: params.teamName.trim().slice(0, 80) || params.teamId,
+    description: params.description.trim().slice(0, 1000),
+    guidelines: params.guidelines.trim().slice(0, 4000),
+    updatedByUid: uid,
+    updatedByName: params.updatedByName.trim().slice(0, 100) || 'Admin',
+    createdAt: existing?.exists() && existing.get('createdAt') ? existing.get('createdAt') : serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
 export async function saveWorkspaceTeams(
-  meta: WorkspaceMeta,
+  _meta: WorkspaceMeta,
   teamIds: string[],
   teamNames: string[]
 ): Promise<void> {
@@ -1088,15 +1524,46 @@ export async function updateMemberRoleAndTeam(params: {
   role: MemberRole;
   teamId: string;
   teamName: string;
+  teamIds?: string[];
+  teamNames?: string[];
+  teamRoles?: Record<string, MemberRole>;
   designation: string;
 }): Promise<void> {
   requireUid();
+  const isOrgWide = params.role === 'owner' || params.role === 'admin' || params.role === 'core';
+  const finalTeamIds = (
+    params.teamIds && params.teamIds.length > 0 ? params.teamIds : [params.teamId]
+  ).slice(0, 10);
+  const finalTeamNames = (
+    params.teamNames && params.teamNames.length > 0 ? params.teamNames : [params.teamName]
+  ).slice(0, 10);
+
+  let resolvedTeamRoles: Record<string, string> = {};
+  let resolvedTopRole: MemberRole = params.role;
+
+  if (!isOrgWide) {
+    finalTeamIds.forEach((tid) => {
+      const explicit = params.teamRoles?.[tid];
+      resolvedTeamRoles[tid] =
+        explicit === 'team_head' || explicit === 'leader' || explicit === 'member'
+          ? explicit
+          : params.role;
+    });
+    const ranked = Object.values(resolvedTeamRoles)
+      .map((r) => r as MemberRole)
+      .sort((a, b) => (ROLE_RANK[a] ?? 9) - (ROLE_RANK[b] ?? 9));
+    if (ranked.length > 0) {
+      resolvedTopRole = ranked[0];
+    }
+  }
+
   await updateDoc(doc(requireDb(), 'workspaces', WORKSPACE_ID, 'memberships', params.member.uid), {
-    role: params.role,
-    teamId: params.teamId,
-    teamName: params.teamName,
-    teamIds: Array.from(new Set([params.teamId, ...(params.member.teamIds || [])])).slice(0, 10),
-    teamNames: Array.from(new Set([params.teamName, ...(params.member.teamNames || [])])).slice(0, 10),
+    role: resolvedTopRole,
+    teamId: finalTeamIds[0] || params.teamId,
+    teamName: finalTeamNames[0] || params.teamName,
+    teamIds: finalTeamIds,
+    teamNames: finalTeamNames,
+    teamRoles: resolvedTeamRoles,
     designation: params.designation.trim().slice(0, 100) || params.member.designation,
     updatedAt: serverTimestamp(),
   });
@@ -1285,6 +1752,43 @@ export async function markAllNotificationsRead(ids: string[]): Promise<void> {
     });
   });
   await batch.commit();
+}
+
+export async function sendSelfTestPush(
+  uid: string
+): Promise<{ sent: number; targetedDevices: number; errors: string[] }> {
+  const currentUser = auth?.currentUser;
+  if (!currentUser) throw new Error('Please sign in first.');
+  const idToken = await currentUser.getIdToken();
+  const res = await fetch('/api/send-push', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      recipientUids: [uid],
+      title: 'AERM Lock-Screen Push Test',
+      body: 'Push notifications are active on this device! Tap to open AERM.',
+      type: 'system',
+      referenceId: 'push_test',
+      notificationId: `push_test_${Date.now()}`,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    sent?: number;
+    targetedDevices?: number;
+    errors?: string[];
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || `Push server returned HTTP ${res.status}`);
+  }
+  return {
+    sent: data.sent || 0,
+    targetedDevices: data.targetedDevices || 0,
+    errors: Array.isArray(data.errors) ? data.errors : [],
+  };
 }
 
 export async function exportWorkspaceBackupJson(): Promise<string> {

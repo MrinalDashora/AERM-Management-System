@@ -198,11 +198,6 @@ fun AermAppShell(
                         viewModel.touchLastSeen()
                     }
                 }
-                Lifecycle.Event.ON_STOP -> {
-                    if (!suspended) {
-                        AermNotificationManager.triggerImmediateBackgroundCheck(context)
-                    }
-                }
                 else -> Unit
             }
         }
