@@ -887,7 +887,7 @@ export async function createTask(params: {
   });
   const taskEmails = Array.from(
     new Set(
-      params.allMembers
+      params.memberships
         .filter((m) => targetUids.includes(m.uid) && m.accountStatus !== 'suspended' && m.email?.includes('@'))
         .map((m) => m.email.trim().toLowerCase())
     )
