@@ -128,6 +128,56 @@ class AermRepository(
         )
     }
 
+    /**
+     * Owner-exclusive live activity audit alert: notifies ONLY the Organization Owner whenever
+     * any member or admin performs workspace/member/team/status/profile/checkpoint activity,
+     * always naming the exact person who performed the action.
+     */
+    private suspend fun notifyOwnerOfActivity(
+        workspaceId: String,
+        actorUid: String,
+        title: String,
+        body: String,
+        teamId: String = "executive",
+        referenceId: String = "",
+        dedupeKey: String = ""
+    ) {
+        val (ownerUid, _) = resolveOwnerAndPushConfig()
+        if (ownerUid.isBlank() || ownerUid == actorUid) return
+        val safeTitle = title.trim().ifBlank { "Workspace Activity" }.take(140)
+        val safeBody = body.trim().ifBlank { safeTitle }.take(600)
+        val safeTeamId = teamId.trim().ifBlank { "executive" }.take(60)
+        val safeRef = referenceId.trim().take(128)
+        val notifId = (dedupeKey.takeIf { it.isNotBlank() } ?: "owner_act_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}").take(128)
+        runCatching {
+            db.collection("workspaces").document(workspaceId)
+                .collection("notifications").document(notifId)
+                .set(
+                    mapOf(
+                        "workspaceId" to workspaceId,
+                        "recipientUid" to ownerUid,
+                        "senderUid" to actorUid,
+                        "teamId" to safeTeamId,
+                        "type" to "system",
+                        "title" to safeTitle,
+                        "body" to safeBody,
+                        "referenceId" to safeRef,
+                        "isRead" to false,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            dispatchInstantPush(
+                recipientUids = listOf(ownerUid),
+                title = safeTitle,
+                body = safeBody,
+                type = "owner_audit",
+                referenceId = safeRef,
+                notificationId = notifId
+            )
+        }
+    }
+
     private fun docNeedsCanonicalHeal(
         snap: DocumentSnapshot,
         requiredKeys: Set<String>,
@@ -745,7 +795,8 @@ class AermRepository(
         phoneNumber: String,
         aadhaarNumber: String,
         photoBase64: String?,
-        designation: String? = null
+        designation: String? = null,
+        dateOfBirth: String? = null
     ): Result<Unit> {
         val uid = requireUserId()
         val userPath = "users/$uid"
@@ -861,7 +912,7 @@ class AermRepository(
             val resolvedPiiTeamName = piiSnap.getString("teamName")?.takeIf { it.isNotBlank() }
                 ?: memberObj?.primaryTeamDisplay()?.takeIf { it.isNotBlank() }
                 ?: "Organization"
-            val resolvedDob = piiSnap.getString("dateOfBirth").orEmpty().take(20)
+            val resolvedDob = (dateOfBirth?.trim()?.take(20) ?: piiSnap.getString("dateOfBirth").orEmpty().take(20))
             batch.set(
                 piiRef,
                 mapOf(
@@ -880,6 +931,14 @@ class AermRepository(
             )
 
             batch.commit().await()
+            notifyOwnerOfActivity(
+                workspaceId = workspaceId,
+                actorUid = uid,
+                title = "Profile Updated: $cleanName",
+                body = "$cleanName updated their personal profile details${if (resolvedDob.isNotBlank()) " (DOB: $resolvedDob)" else ""}.",
+                teamId = memberObj?.teamId.orEmpty(),
+                referenceId = uid
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1344,7 +1403,9 @@ class AermRepository(
         role: MemberRole,
         designation: String,
         isTechMember: Boolean,
-        assignedEmail: String? = null
+        assignedEmail: String? = null,
+        requestedByName: String = "",
+        approvedByName: String = ""
     ): Result<MemberSlot> {
         val adminUid = requireUserId()
         if (!CryptoUtils.isValidFlexibleMemberId(rawMemberId)) {
@@ -1416,6 +1477,9 @@ class AermRepository(
             }
 
             val cleanDesignation = designation.trim().ifBlank { role.label }.take(100)
+            val actorName = (callerMembership?.displayName ?: auth.currentUser?.displayName ?: "Admin").trim().ifBlank { "Admin" }.take(100)
+            val cleanRequestedBy = requestedByName.trim().take(100)
+            val cleanApprovedBy = approvedByName.trim().take(100)
             val payload = mutableMapOf<String, Any>(
                 "workspaceId" to workspaceId,
                 "memberIdDisplay" to displayId,
@@ -1427,6 +1491,7 @@ class AermRepository(
                 "isTechMember" to effectiveTechFlag,
                 "claimedByUid" to "",
                 "createdByUid" to adminUid,
+                "createdByName" to actorName,
                 "workspaceAdminUids" to adminUids.toList().take(50),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
@@ -1434,7 +1499,27 @@ class AermRepository(
             if (cleanEmail != null) {
                 payload["assignedEmail"] = cleanEmail
             }
+            if (cleanRequestedBy.isNotBlank()) {
+                payload["requestedByName"] = cleanRequestedBy
+            }
+            if (cleanApprovedBy.isNotBlank()) {
+                payload["approvedByName"] = cleanApprovedBy
+            }
             slotRef.set(payload).await()
+            val attributionNote = when {
+                cleanRequestedBy.isNotBlank() && cleanApprovedBy.isNotBlank() ->
+                    "$cleanApprovedBy approved & added $displayId (${role.label} • ${matchedTeam.name})${if (cleanEmail != null) " for $cleanEmail" else ""} — Requested by $cleanRequestedBy."
+                else ->
+                    "$actorName added member ID $displayId (${role.label} • ${matchedTeam.name})${if (cleanEmail != null) " for $cleanEmail" else ""}."
+            }
+            notifyOwnerOfActivity(
+                workspaceId = workspaceId,
+                actorUid = adminUid,
+                title = if (cleanRequestedBy.isNotBlank()) "Member Approved: $displayId" else "Member Added: $displayId",
+                body = attributionNote,
+                teamId = matchedTeam.id,
+                referenceId = normalizedId
+            )
             val created = slotRef.get().await().toObject(MemberSlot::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 ?: MemberSlot(
                     workspaceId = workspaceId,
@@ -1445,7 +1530,10 @@ class AermRepository(
                     role = role.key,
                     designation = cleanDesignation,
                     isTechMember = effectiveTechFlag,
-                    assignedEmail = cleanEmail
+                    assignedEmail = cleanEmail,
+                    createdByName = actorName,
+                    requestedByName = cleanRequestedBy,
+                    approvedByName = cleanApprovedBy
                 )
             Result.success(created)
         } catch (e: CancellationException) {
@@ -1575,6 +1663,9 @@ class AermRepository(
             } else {
                 emptyMap()
             }
+            val slotRequestedBy = freshSlotSnap.getString("requestedByName").orEmpty().trim().take(100)
+            val slotApprovedBy = freshSlotSnap.getString("approvedByName").orEmpty().trim().take(100)
+            val slotCreatedBy = freshSlotSnap.getString("createdByName").orEmpty().trim().take(100)
             val membershipPayload = mutableMapOf<String, Any>(
                 "uid" to uid,
                 "workspaceId" to workspaceId,
@@ -1594,6 +1685,9 @@ class AermRepository(
                 "createdAt" to membershipCreatedAt,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+            if (slotRequestedBy.isNotBlank()) membershipPayload["requestedByName"] = slotRequestedBy
+            if (slotApprovedBy.isNotBlank()) membershipPayload["approvedByName"] = slotApprovedBy
+            if (slotCreatedBy.isNotBlank()) membershipPayload["addedByName"] = slotCreatedBy
             existingMemberSnap.getString("photoBase64")?.let { membershipPayload["photoBase64"] = it }
             batch.set(membershipRef, membershipPayload)
 
@@ -1638,6 +1732,23 @@ class AermRepository(
             batch.set(userRef, canonicalUserPayload)
 
             batch.commit().await()
+            val onboardingNote = when {
+                slotRequestedBy.isNotBlank() && slotApprovedBy.isNotBlank() ->
+                    " • Requested by $slotRequestedBy • Approved by $slotApprovedBy"
+                slotApprovedBy.isNotBlank() ->
+                    " • Approved by $slotApprovedBy"
+                slotCreatedBy.isNotBlank() ->
+                    " • Added by $slotCreatedBy"
+                else -> ""
+            }
+            notifyOwnerOfActivity(
+                workspaceId = workspaceId,
+                actorUid = uid,
+                title = "New Member Joined: $cleanFullName",
+                body = "$cleanFullName ($rawSlotDisplayId) activated their account in $rawSlotTeamName$onboardingNote.",
+                teamId = rawSlotTeamId,
+                referenceId = uid
+            )
             val membership = db.document(membershipPath).get().await()
                 .toObject(WorkspaceMembership::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 ?: throw IllegalStateException("Registration committed but membership unavailable.")
@@ -1719,6 +1830,7 @@ class AermRepository(
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             batch.update(db.document(membershipPath), updateFields)
+            val actorName = (callerMembership?.displayName ?: auth.currentUser?.displayName ?: "Admin").trim().ifBlank { "Admin" }
             val roleNote = if (isOrgWide) target.roleEnum().label else scopedRoleForNewTeam.label
             val notifId = "team_add_${targetTeam.id}_${System.currentTimeMillis()}"
             batch.set(
@@ -1730,7 +1842,7 @@ class AermRepository(
                     "teamId" to targetTeam.id,
                     "type" to "system",
                     "title" to "Added to ${targetTeam.name}".take(140),
-                    "body" to "You joined ${targetTeam.name} as $roleNote. Your role in each team stays isolated.".take(600),
+                    "body" to "$actorName allotted you to ${targetTeam.name} as $roleNote. Your role in each team stays isolated.".take(600),
                     "referenceId" to targetTeam.id,
                     "isRead" to false,
                     "createdAt" to FieldValue.serverTimestamp(),
@@ -1738,6 +1850,22 @@ class AermRepository(
                 )
             )
             batch.commit().await()
+            dispatchInstantPush(
+                recipientUids = listOf(targetUid),
+                title = "Added to ${targetTeam.name}",
+                body = "$actorName allotted you to ${targetTeam.name} as $roleNote.",
+                type = "system",
+                referenceId = targetTeam.id,
+                notificationId = notifId
+            )
+            notifyOwnerOfActivity(
+                workspaceId = workspaceId,
+                actorUid = callerUid,
+                title = "Team Allotted: ${target.displayName}",
+                body = "$actorName allotted ${target.displayName} to ${targetTeam.name} as $roleNote.",
+                teamId = targetTeam.id,
+                referenceId = targetUid
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1805,6 +1933,16 @@ class AermRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+            val actorName = (callerMembership?.displayName ?: auth.currentUser?.displayName ?: "Admin").trim().ifBlank { "Admin" }
+            val removedTeamName = teamNameMap[teamId] ?: teamId
+            notifyOwnerOfActivity(
+                workspaceId = workspaceId,
+                actorUid = callerUid,
+                title = "Removed from Team: ${target.displayName}",
+                body = "$actorName removed ${target.displayName} from $removedTeamName.",
+                teamId = teamId,
+                referenceId = targetUid
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1847,6 +1985,12 @@ class AermRepository(
                 return Result.failure(IllegalStateException("You cannot delete your own active admin account."))
             }
 
+            val wsRef = db.collection("workspaces").document(workspaceId)
+            val callerMembership = wsRef.collection("memberships").document(currentUid).get().await()
+                .toObject(WorkspaceMembership::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            val targetSnap = db.document(membershipPath).get().await()
+            val targetName = targetSnap.getString("displayName")?.trim()?.takeIf { it.isNotBlank() } ?: memberIdNormalized
+
             val batch = db.batch()
             val piiRef = db.document("$membershipPath/private/pii")
             batch.delete(piiRef)
@@ -1858,7 +2002,6 @@ class AermRepository(
                 batch.delete(slotRef)
             }
 
-            val wsRef = db.collection("workspaces").document(workspaceId)
             val wsSnap = wsRef.get().await()
             val admins = (wsSnap.get("adminUids") as? List<*>)?.filterIsInstance<String>().orEmpty()
             if (admins.contains(targetUid)) {
@@ -1885,6 +2028,14 @@ class AermRepository(
             }
 
             batch.commit().await()
+            val actorName = (callerMembership?.displayName ?: auth.currentUser?.displayName ?: "Admin").trim().ifBlank { "Admin" }
+            notifyOwnerOfActivity(
+                workspaceId = workspaceId,
+                actorUid = currentUid,
+                title = "Member Removed: $targetName",
+                body = "$actorName removed $targetName ($normalized) from the AERM workspace.",
+                referenceId = targetUid
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -2295,6 +2446,9 @@ class AermRepository(
             if (existingLastSeen != null) {
                 canonicalMembership["lastSeenAt"] = existingLastSeen
             }
+            target.requestedByName.trim().take(100).takeIf { it.isNotBlank() }?.let { canonicalMembership["requestedByName"] = it }
+            target.approvedByName.trim().take(100).takeIf { it.isNotBlank() }?.let { canonicalMembership["approvedByName"] = it }
+            target.addedByName.trim().take(100).takeIf { it.isNotBlank() }?.let { canonicalMembership["addedByName"] = it }
 
             val batch = db.batch()
             // Canonical set strips any legacy keys that could trigger PERMISSION_DENIED
@@ -2320,6 +2474,9 @@ class AermRepository(
                     "createdAt" to slotCreatedAt,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
+                oldSlotSnap?.getString("createdByName")?.trim()?.take(100)?.takeIf { it.isNotBlank() }?.let { canonicalSlot["createdByName"] = it }
+                oldSlotSnap?.getString("requestedByName")?.trim()?.take(100)?.takeIf { it.isNotBlank() }?.let { canonicalSlot["requestedByName"] = it }
+                oldSlotSnap?.getString("approvedByName")?.trim()?.take(100)?.takeIf { it.isNotBlank() }?.let { canonicalSlot["approvedByName"] = it }
                 val slotEmail = (oldSlotSnap?.getString("assignedEmail") ?: safeEmail).trim().take(120)
                 if (slotEmail.isNotBlank()) canonicalSlot["assignedEmail"] = slotEmail
 
@@ -2420,6 +2577,15 @@ class AermRepository(
             }
 
             batch.commit().await()
+            val actorName = (callerMembership?.displayName ?: auth.currentUser?.displayName ?: "Admin").trim().ifBlank { "Admin" }
+            notifyOwnerOfActivity(
+                workspaceId = workspaceId,
+                actorUid = callerUid,
+                title = "Member Updated: $cleanName",
+                body = "$actorName updated $cleanName → ${cleanTeamNames.joinToString(", ")} (${effectiveRole.label}).",
+                teamId = primaryTeamId,
+                referenceId = targetUid
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -2579,25 +2745,54 @@ class AermRepository(
         val colPath = "workspaces/$workspaceId/tasks"
         val baseRef = db.collection("workspaces").document(workspaceId).collection("tasks")
         val qTeams = teamIds.map { it.trim() }.filter { it.isNotBlank() && it != "executive" }.distinct().take(10)
-        if (!isAdminOrOwner && qTeams.isEmpty()) {
-            emit(emptyList())
+        if (isAdminOrOwner) {
+            emitAll(
+                baseRef.snapshots()
+                    .map { snap ->
+                        snap.toObjects(WorkspaceTask::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            .sortedBy { if (it.deadlineEpochMs > 0L) it.deadlineEpochMs else Long.MAX_VALUE }
+                    }
+                    .catch { e ->
+                        handleCatch(e, OperationType.LIST, colPath, viewerUid)
+                        throw e
+                    }
+            )
             return@flow
         }
-        val query = when {
-            isAdminOrOwner -> baseRef
-            qTeams.size == 1 -> baseRef.whereEqualTo("teamId", qTeams.first())
-            else -> baseRef.whereIn("teamId", qTeams)
+        val viewerFlow = baseRef.whereArrayContains("allowedViewerUids", viewerUid)
+            .snapshots()
+            .map { snap ->
+                snap.toObjects(WorkspaceTask::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }
+            .catch { emit(emptyList()) }
+
+        if (qTeams.isEmpty()) {
+            emitAll(
+                viewerFlow.map { list ->
+                    list.sortedBy { if (it.deadlineEpochMs > 0L) it.deadlineEpochMs else Long.MAX_VALUE }
+                }
+            )
+            return@flow
         }
+        val teamQuery = if (qTeams.size == 1) {
+            baseRef.whereEqualTo("teamId", qTeams.first())
+        } else {
+            baseRef.whereIn("teamId", qTeams)
+        }
+        val teamFlow = teamQuery.snapshots()
+            .map { snap ->
+                snap.toObjects(WorkspaceTask::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }
+            .catch { e ->
+                handleCatch(e, OperationType.LIST, colPath, viewerUid)
+                throw e
+            }
         emitAll(
-            query.snapshots()
-                .map { snap ->
-                    snap.toObjects(WorkspaceTask::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedBy { it.deadlineEpochMs }
-                }
-                .catch { e ->
-                    handleCatch(e, OperationType.LIST, colPath, viewerUid)
-                    throw e
-                }
+            kotlinx.coroutines.flow.combine(teamFlow, viewerFlow) { byTeam, byViewer ->
+                (byTeam + byViewer)
+                    .distinctBy { it.id }
+                    .sortedBy { if (it.deadlineEpochMs > 0L) it.deadlineEpochMs else Long.MAX_VALUE }
+            }
         )
     }
 
@@ -2615,7 +2810,9 @@ class AermRepository(
         checkpointTitles: List<String>,
         createdByName: String,
         notifyTeamMembers: List<WorkspaceMembership>,
-        isPriority: Boolean = false
+        isPriority: Boolean = false,
+        teamIds: List<String> = emptyList(),
+        teamNames: List<String> = emptyList()
     ): Result<String> {
         val uid = requireUserId()
         val taskId = UUID.randomUUID().toString()
@@ -2627,13 +2824,16 @@ class AermRepository(
             }
             val cleanTitle = title.trim().ifBlank { "Team Task" }.take(140)
             val cleanDescription = description.trim().take(2000)
-            val cleanTeamName = teamName.trim().ifBlank { cleanTeamId }.take(80)
+            val cleanTeamIds = (teamIds.map { it.trim().take(60) }.filter { it.isNotBlank() && it != "executive" } + cleanTeamId).distinct().take(15)
+            val cleanTeamNames = (teamNames.map { it.trim().take(80) }.filter { it.isNotBlank() } + teamName.trim().ifBlank { cleanTeamId }.take(80)).distinct().take(15)
+            val cleanTeamName = if (cleanTeamNames.size > 1) cleanTeamNames.joinToString(", ").take(80) else cleanTeamNames.first()
             val cleanHours = requiredHours.coerceIn(0L, 5000L)
             val safeCreatedBy = createdByName.trim().ifBlank { "Member" }.take(100)
             val cleanCheckpoints = checkpointTitles.map { it.trim() }.filter { it.isNotBlank() }.take(30)
                 .ifEmpty { listOf("Initial Draft", "Review", "Completed") }
             val cpIds = cleanCheckpoints.indices.map { "cp_${it + 1}" }
             val cpFlags = cleanCheckpoints.map { false }
+            val cpClearedBy = cleanCheckpoints.map { "" }
             val cleanAssigneeUids = assigneeUids.distinct().take(50)
             val cleanAssigneeNames = assigneeNames.take(50)
             val viewers = (allowedViewerUids + cleanAssigneeUids + uid).distinct().take(200)
@@ -2651,6 +2851,8 @@ class AermRepository(
                     "description" to cleanDescription,
                     "teamId" to cleanTeamId,
                     "teamName" to cleanTeamName,
+                    "teamIds" to cleanTeamIds,
+                    "teamNames" to cleanTeamNames,
                     "assigneeUids" to cleanAssigneeUids,
                     "assigneeNames" to cleanAssigneeNames,
                     "allowedViewerUids" to viewers,
@@ -2660,6 +2862,7 @@ class AermRepository(
                     "checkpointIds" to cpIds,
                     "checkpointTitles" to cleanCheckpoints,
                     "checkpointDoneFlags" to cpFlags,
+                    "checkpointCompletedBy" to cpClearedBy,
                     "acceptedByUids" to initialAcceptedUids,
                     "acceptedAtByUid" to initialAcceptedMap,
                     "requiresAcceptance" to !isPriority,
@@ -2817,11 +3020,16 @@ class AermRepository(
         workspaceId: String,
         taskId: String,
         checkpointIndex: Int,
-        isDone: Boolean
+        isDone: Boolean,
+        completedByName: String = ""
     ): Result<TaskStatus> {
-        requireUserId()
+        val actorUid = requireUserId()
         val taskPath = "workspaces/$workspaceId/tasks/$taskId"
         return try {
+            val safeActor = completedByName.trim().take(100)
+            var taskTitle = "Task"
+            var taskTeamId = "executive"
+            var cpTitle = "Checkpoint"
             val newStatus = db.runTransaction { tx ->
                 val ref = db.document(taskPath)
                 val snap = tx.get(ref)
@@ -2830,6 +3038,14 @@ class AermRepository(
                 val flags = task.checkpointDoneFlags.toMutableList()
                 require(checkpointIndex in flags.indices) { "Invalid checkpoint index." }
                 flags[checkpointIndex] = isDone
+                taskTitle = task.title
+                taskTeamId = task.teamId
+                cpTitle = task.checkpointTitles.getOrElse(checkpointIndex) { "Checkpoint ${checkpointIndex + 1}" }
+
+                val clearedBy = MutableList(flags.size) { i ->
+                    task.checkpointCompletedBy.getOrElse(i) { "" }
+                }
+                clearedBy[checkpointIndex] = if (isDone) safeActor else ""
 
                 val doneCount = flags.count { it }
                 val computedStatus = when {
@@ -2842,12 +3058,23 @@ class AermRepository(
                     ref,
                     mapOf(
                         "checkpointDoneFlags" to flags,
+                        "checkpointCompletedBy" to clearedBy,
                         "status" to computedStatus.key,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
                 computedStatus
             }.await()
+            val verb = if (isDone) "cleared" else "reopened"
+            val actorLabel = safeActor.ifBlank { "A member" }
+            notifyOwnerOfActivity(
+                workspaceId = workspaceId,
+                actorUid = actorUid,
+                title = "Checkpoint ${if (isDone) "Cleared" else "Updated"}: $taskTitle",
+                body = "$actorLabel $verb '$cpTitle' on '$taskTitle' (${newStatus.label}).",
+                teamId = taskTeamId,
+                referenceId = taskId
+            )
             Result.success(newStatus)
         } catch (e: CancellationException) {
             throw e
@@ -4311,7 +4538,9 @@ class AermRepository(
                     role = MemberRole.fromKey(request.requestedRole),
                     designation = request.designation,
                     isTechMember = false,
-                    assignedEmail = request.assignedEmail
+                    assignedEmail = request.assignedEmail,
+                    requestedByName = request.requestedByName,
+                    approvedByName = cleanReviewer
                 )
                 if (slotRes.isFailure) {
                     return Result.failure(slotRes.exceptionOrNull() ?: IllegalStateException("Could not approve member slot."))
@@ -4334,8 +4563,9 @@ class AermRepository(
                 request.requestedByUid.takeIf { it.isNotBlank() && it != reviewerUid },
                 ownerUid.takeIf { it.isNotBlank() && it != reviewerUid }
             ).distinct()
-            val memDecTitle = (if (approve) "Member Request Approved: ${request.memberIdDisplay}" else "Member Request Declined: ${request.memberIdDisplay}").take(140)
-            val memDecBody = (if (approve) "$cleanReviewer approved member invite ${request.memberIdDisplay} for ${request.teamName}." else "$cleanReviewer declined member request ${request.memberIdDisplay} for ${request.teamName}.").take(600)
+            val reqBy = request.requestedByName.ifBlank { "Department Head" }
+            val memDecTitle = (if (approve) "Member Approved: ${request.memberIdDisplay}" else "Member Request Declined: ${request.memberIdDisplay}").take(140)
+            val memDecBody = (if (approve) "$cleanReviewer approved ${request.memberIdDisplay} (${request.teamName}) • Requested by $reqBy." else "$cleanReviewer declined ${request.memberIdDisplay} (${request.teamName}) • Requested by $reqBy.").take(600)
             memDecTargets.forEach { targetUid ->
                 val notifId = "memreq_dec_${request.id}_${targetUid.take(8)}".take(128)
                 batch.set(
@@ -4866,6 +5096,20 @@ class AermRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+            val actorName = (callerMembership?.displayName ?: auth.currentUser?.displayName ?: "Admin").trim().ifBlank { "Admin" }
+            val actionLabel = when (newStatus) {
+                com.example.data.model.AccountStatus.ACTIVE -> "Activated"
+                com.example.data.model.AccountStatus.INACTIVE -> "Inactivated"
+                com.example.data.model.AccountStatus.SUSPENDED -> "Suspended"
+            }
+            notifyOwnerOfActivity(
+                workspaceId = workspaceId,
+                actorUid = callerUid,
+                title = "Member $actionLabel: ${targetMember.displayName}",
+                body = "$actorName marked ${targetMember.displayName} (${targetMember.memberIdDisplay}) as ${newStatus.label}.",
+                teamId = targetMember.teamId,
+                referenceId = targetUid
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

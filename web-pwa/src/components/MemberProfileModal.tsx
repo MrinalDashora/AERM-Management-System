@@ -249,6 +249,25 @@ export const MemberProfileModal: React.FC<MemberProfileModalProps> = ({
               </div>
             )}
           </div>
+          {(member.requestedByName || member.approvedByName || member.addedByName) && (
+            <div className="pt-2 border-t border-[var(--border)] text-xs text-[var(--ink-secondary)]">
+              <span className="font-bold uppercase tracking-wider text-[10px] mr-1.5">Onboarding:</span>
+              {member.requestedByName && member.approvedByName ? (
+                <>
+                  Requested by <strong className="text-[var(--ink)]">{member.requestedByName}</strong> • Approved by{' '}
+                  <strong className="text-[var(--ink)]">{member.approvedByName}</strong>
+                </>
+              ) : member.approvedByName ? (
+                <>
+                  Approved by <strong className="text-[var(--ink)]">{member.approvedByName}</strong>
+                </>
+              ) : (
+                <>
+                  Added by <strong className="text-[var(--ink)]">{member.addedByName}</strong>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Assigned Tasks */}

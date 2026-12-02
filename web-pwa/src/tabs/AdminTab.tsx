@@ -8,6 +8,7 @@ import {
   Edit3,
   KeyRound,
   Layers,
+  Mail,
   Plus,
   Search,
   Settings,
@@ -22,6 +23,7 @@ import {
   createMemberSlot,
   deleteMemberSlot,
   exportWorkspaceBackupJson,
+  resendMemberSlotInviteEmail,
   resolveMemberJoinRequest,
   saveWorkspaceTeams,
   updateMaintenanceMode,
@@ -152,6 +154,11 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
     [memberRequests]
   );
 
+  const resolvedJoinReqs = useMemo(
+    () => memberRequests.filter((r) => r.status !== 'pending').slice(0, 20),
+    [memberRequests]
+  );
+
   const openEditMember = (m: WorkspaceMembership) => {
     setEditingMember(m);
     setEditRole(m.role);
@@ -256,7 +263,11 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
       return;
     }
     try {
-      await updateMemberAccountStatus(memberUidOf(member), status);
+      await updateMemberAccountStatus(memberUidOf(member), status, {
+        memberName: member.displayName,
+        actorName: myMembership?.displayName || 'Admin',
+        teamId: member.teamId,
+      });
       showToast(`${member.displayName} is now ${status.toUpperCase()}.`);
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : 'Failed to update status.', true);
@@ -298,6 +309,7 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
         teamNames: finalNames,
         teamRoles: isEditOrgWide ? {} : scopedRoles,
         designation: editDesignation,
+        actorName: myMembership?.displayName || 'Admin',
       });
       showToast(`Updated ${editingMember.displayName}.`);
       setEditingMember(null);
@@ -314,7 +326,7 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
     const pickedTeam = teams.find((t) => t.id === (slotTeamId || teams[0]?.id));
     setCreatingSlot(true);
     try {
-      await createMemberSlot({
+      const mailOutcome = await createMemberSlot({
         rawMemberId: slotId,
         teamId: pickedTeam?.id || 'executive',
         teamName: pickedTeam?.name || 'Organization',
@@ -323,8 +335,18 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
         assignedEmail: slotEmail,
         isTechMember: slotIsTech,
         workspaceAdminUids: workspaceMeta?.adminUids || [],
+        actorName: myMembership?.displayName || 'Admin',
       });
-      showToast(`Invite slot ${slotId.trim().toUpperCase()} created!`);
+      const idUpper = slotId.trim().toUpperCase();
+      if (mailOutcome?.sent) {
+        showToast(`Invite ${idUpper} created & email sent to ${slotEmail.trim()}!`);
+      } else if (mailOutcome && !mailOutcome.configured) {
+        showToast(`Invite ${idUpper} created (set SMTP_EMAIL & SMTP_APP_PASSWORD in Vercel for live email).`);
+      } else if (mailOutcome && mailOutcome.error) {
+        showToast(`Invite ${idUpper} created, but email failed: ${mailOutcome.error}`, true);
+      } else {
+        showToast(`Invite slot ${idUpper} created!`);
+      }
       setSlotId('');
       setSlotEmail('');
       setSlotIsTech(false);
@@ -401,13 +423,13 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
   ];
 
   return (
-    <div className="space-y-4">
-      <div className="aerm-card p-4 sm:p-5 bg-gradient-to-r from-[var(--primary-soft)]/70 to-[var(--bg-surface)]">
+    <div className="space-y-4 w-full max-w-full overflow-x-hidden">
+      <div className="aerm-card p-4 sm:p-5 bg-gradient-to-r from-[var(--primary-soft)]/70 to-[var(--bg-surface)] overflow-hidden">
         <div className="flex items-center gap-2 text-xs font-bold text-[var(--primary)]">
-          <ShieldCheck className="w-4 h-4" />
-          <span>Admin Console • AERM</span>
+          <ShieldCheck className="w-4 h-4 shrink-0" />
+          <span className="truncate">Admin Console • AERM</span>
         </div>
-        <p className="text-xs text-[var(--ink-secondary)] mt-1">
+        <p className="text-xs text-[var(--ink-secondary)] mt-1 leading-relaxed break-words">
           {isOwner
             ? 'Owner privileges: Active / Inactive / Suspend accounts, Teams & Departments, Multi-Team Roles, Invites, Maintenance & Push.'
             : isAdminOrOwner
@@ -416,8 +438,8 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
         </p>
       </div>
 
-      {/* Sub-Tabs */}
-      <div className="aerm-card p-1.5 flex flex-wrap gap-1">
+      {/* Sub-Tabs — 2x2 grid on narrow phones, 4-col on sm+ so zero horizontal overflow */}
+      <div className="aerm-card p-1.5 grid grid-cols-2 sm:grid-cols-4 gap-1.5">
         {tabs
           .filter((t) => t.visible)
           .map((t) => {
@@ -428,7 +450,7 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
                 key={t.id}
                 type="button"
                 onClick={() => setSubTab(t.id)}
-                className={`flex-1 min-w-[90px] flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-xs font-semibold transition ${
+                className={`min-w-0 flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-xl text-xs font-semibold transition ${
                   active
                     ? 'bg-[var(--primary)] text-white shadow-sm'
                     : 'text-[var(--ink-secondary)] hover:text-[var(--ink)]'
@@ -441,24 +463,24 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
           })}
       </div>
 
-      {/* 1. TEAMS & DEPARTMENTS (Clickable to open TeamDetailModal) */}
+      {/* 1. TEAMS & DEPARTMENTS (Mobile-safe responsive cards, zero horizontal overflow) */}
       {subTab === 'teams' && isAdminOrOwner && (
-        <div className="space-y-4">
-          <form onSubmit={handleAddTeam} className="aerm-card p-4 flex flex-col sm:flex-row gap-2.5">
+        <div className="space-y-3 w-full max-w-full overflow-hidden">
+          <form onSubmit={handleAddTeam} className="aerm-card p-3.5 sm:p-4 flex flex-col sm:flex-row gap-2.5">
             <input
-              className="aerm-input flex-1"
+              className="aerm-input flex-1 min-w-0"
               placeholder="New Team / Department Name (e.g. Design Studio)"
               value={newTeamName}
               onChange={(e) => setNewTeamName(e.target.value)}
               required
             />
-            <button type="submit" disabled={savingTeams} className="aerm-btn-primary text-xs shrink-0">
+            <button type="submit" disabled={savingTeams} className="aerm-btn-primary text-xs shrink-0 w-full sm:w-auto">
               <Plus className="w-4 h-4" />
               Add Team
             </button>
           </form>
 
-          <div className="aerm-card divide-y divide-[var(--border)]">
+          <div className="aerm-card divide-y divide-[var(--border)] overflow-hidden">
             {teams.map((t) => {
               const teamMembers = memberships.filter((m) => belongsToTeam(m, t.id));
               const dept = departments.find((d) => d.teamId === t.id || d.id === t.id);
@@ -466,22 +488,24 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
               return (
                 <div
                   key={t.id}
-                  className="p-4 flex items-center justify-between gap-3 hover:bg-[var(--bg-subtle)]/60 transition"
+                  className="p-3.5 sm:p-4 flex items-center gap-2 hover:bg-[var(--bg-subtle)]/60 transition w-full max-w-full overflow-hidden"
                 >
                   <button
                     type="button"
                     onClick={() => setSelectedTeamId(t.id)}
-                    className="flex-1 min-w-0 text-left flex items-center justify-between gap-3"
+                    className="flex-1 min-w-0 text-left flex items-center justify-between gap-2"
                   >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="text-sm font-bold flex items-center gap-2">
-                        <span className="truncate">{t.name}</span>
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="text-sm font-bold break-words leading-snug">
+                          {t.name}
+                        </span>
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--primary-soft)] text-[var(--primary)] shrink-0">
-                          {teamMembers.length} member{teamMembers.length === 1 ? '' : 's'}
+                          {teamMembers.length} {teamMembers.length === 1 ? 'member' : 'members'}
                         </span>
                       </div>
-                      <div className="text-xs text-[var(--ink-secondary)] truncate">
-                        {dept?.description || 'Tap to view team roster, roles, department guidelines & work'}
+                      <div className="text-xs text-[var(--ink-secondary)] line-clamp-2 break-words leading-snug">
+                        {dept?.description || 'Tap to view team roster, roles, guidelines & work'}
                       </div>
                     </div>
                     <ChevronRight className="w-4 h-4 text-[var(--ink-secondary)] shrink-0" />
@@ -746,14 +770,20 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
                         type="button"
                         onClick={async () => {
                           try {
-                            await resolveMemberJoinRequest({
+                            const mailOutcome = await resolveMemberJoinRequest({
                               request: req,
                               approve: true,
                               reviewerName: myMembership?.displayName || 'Admin',
                               workspaceAdminUids: workspaceMeta?.adminUids || [],
                               sysConfig: systemConfig,
                             });
-                            showToast('Invite approved & slot created!');
+                            if (mailOutcome?.sent) {
+                              showToast(`Approved & emailed ${req.assignedEmail}!`);
+                            } else if (mailOutcome && !mailOutcome.configured) {
+                              showToast('Invite approved & slot created (configure Vercel SMTP env vars for live email).');
+                            } else {
+                              showToast('Invite approved & slot created!');
+                            }
                           } catch (err: unknown) {
                             showToast(err instanceof Error ? err.message : 'Failed.', true);
                           }
@@ -789,6 +819,51 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
             </div>
           )}
 
+          {/* Recent Approved / Declined Join Requests */}
+          {resolvedJoinReqs.length > 0 && (
+            <div className="aerm-card p-5 space-y-3">
+              <h3 className="text-sm font-bold">
+                Recent Member Request Decisions ({resolvedJoinReqs.length})
+              </h3>
+              <div className="space-y-2.5">
+                {resolvedJoinReqs.map((req) => {
+                  const approved = req.status === 'approved';
+                  return (
+                    <div
+                      key={req.id}
+                      className="rounded-xl bg-[var(--bg-subtle)] p-3.5 space-y-1"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-sm font-bold">
+                          {req.memberIdDisplay} • {req.teamName}
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            approved
+                              ? 'bg-[var(--success-soft)] text-[var(--success)]'
+                              : 'bg-[var(--danger-soft)] text-[var(--danger)]'
+                          }`}
+                        >
+                          {approved ? 'Approved' : 'Declined'}
+                        </span>
+                      </div>
+                      <div className="text-xs text-[var(--ink-secondary)]">
+                        {req.assignedEmail} • {ROLE_LABELS[req.requestedRole] || req.requestedRole} ({req.designation})
+                      </div>
+                      <div className="text-[11px] text-[var(--ink-secondary)]">
+                        Requested by <strong className="text-[var(--ink)]">{req.requestedByName || 'Department Head'}</strong>
+                        {' • '}
+                        {approved ? 'Approved' : 'Declined'} by{' '}
+                        <strong className="text-[var(--ink)]">{req.reviewedByName || 'Admin'}</strong>
+                        {req.reviewedAt ? ` • ${formatTimestamp(req.reviewedAt)}` : ''}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Active Unclaimed Invite Slots */}
           <div className="aerm-card p-5 space-y-3">
             <h3 className="text-sm font-bold">Unclaimed Invite Slots ({unclaimedSlots.length})</h3>
@@ -814,8 +889,45 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
                         {slot.teamName} • {slot.designation}
                         {slot.assignedEmail ? ` • ${slot.assignedEmail}` : ''}
                       </div>
+                      {(slot.requestedByName || slot.approvedByName || slot.createdByName) && (
+                        <div className="text-[11px] text-[var(--ink-secondary)]">
+                          {slot.requestedByName && slot.approvedByName ? (
+                            <>
+                              Requested by <strong className="text-[var(--ink)]">{slot.requestedByName}</strong> • Approved by{' '}
+                              <strong className="text-[var(--ink)]">{slot.approvedByName}</strong>
+                            </>
+                          ) : slot.approvedByName ? (
+                            <>
+                              Approved by <strong className="text-[var(--ink)]">{slot.approvedByName}</strong>
+                            </>
+                          ) : (
+                            <>
+                              Added by <strong className="text-[var(--ink)]">{slot.createdByName}</strong>
+                            </>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {slot.assignedEmail && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const out = await resendMemberSlotInviteEmail(slot);
+                            if (out.sent) {
+                              showToast(`Invite email re-sent to ${slot.assignedEmail}!`);
+                            } else if (!out.configured) {
+                              showToast('Configure SMTP_EMAIL & SMTP_APP_PASSWORD in Vercel env vars to send live email.', true);
+                            } else {
+                              showToast(out.error || 'Could not resend invite email.', true);
+                            }
+                          }}
+                          className="aerm-btn-secondary !min-h-[36px] !px-3 text-xs"
+                        >
+                          <Mail className="w-3.5 h-3.5" />
+                          Resend Mail
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -832,7 +944,7 @@ export const AdminTab: React.FC<AdminTabProps> = ({ initialSubTab, onClearInitia
                         onClick={async () => {
                           if (!window.confirm(`Delete slot ${slot.memberIdDisplay}?`)) return;
                           try {
-                            await deleteMemberSlot(slot.id);
+                            await deleteMemberSlot(slot.id, myMembership?.displayName || 'Admin');
                             showToast('Invite slot deleted.');
                           } catch (err: unknown) {
                             showToast(err instanceof Error ? err.message : 'Delete failed.', true);

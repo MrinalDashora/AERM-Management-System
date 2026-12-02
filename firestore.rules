@@ -382,7 +382,7 @@ service cloud.firestore {
 
     function isValidMemberSlot(data, wsId, slotId) {
       return data.keys().hasAll(['workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'role', 'designation', 'isTechMember', 'claimedByUid', 'createdByUid', 'workspaceAdminUids', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'role', 'designation', 'isTechMember', 'assignedEmail', 'claimedByUid', 'createdByUid', 'workspaceAdminUids', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'role', 'designation', 'isTechMember', 'assignedEmail', 'claimedByUid', 'createdByUid', 'createdByName', 'requestedByName', 'approvedByName', 'workspaceAdminUids', 'createdAt', 'updatedAt']) &&
         data.workspaceId == wsId &&
         data.memberIdNormalized == slotId &&
         isValidNormalizedMemberId(data.memberIdNormalized) &&
@@ -395,6 +395,9 @@ service cloud.firestore {
         (!('assignedEmail' in data) || data.assignedEmail == null || isStringBounded(data.assignedEmail, 0, 120)) &&
         isStringBounded(data.claimedByUid, 0, 128) &&
         isStringBounded(data.createdByUid, 1, 128) &&
+        (!('createdByName' in data) || data.createdByName == null || isStringBounded(data.createdByName, 0, 100)) &&
+        (!('requestedByName' in data) || data.requestedByName == null || isStringBounded(data.requestedByName, 0, 100)) &&
+        (!('approvedByName' in data) || data.approvedByName == null || isStringBounded(data.approvedByName, 0, 100)) &&
         isStringListBounded(data.workspaceAdminUids, 50) &&
         isValidTimestamp(data.createdAt) &&
         isValidTimestamp(data.updatedAt);
@@ -402,7 +405,7 @@ service cloud.firestore {
 
     function isValidWorkspaceMembership(data, wsId, memberUid) {
       return data.keys().hasAll(['uid', 'workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'role', 'isTechMember', 'designation', 'displayName', 'email', 'allowedViewerUids', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'teamIds', 'teamNames', 'teamRoles', 'role', 'isTechMember', 'accountStatus', 'lastSeenAt', 'designation', 'displayName', 'photoBase64', 'email', 'allowedViewerUids', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'workspaceId', 'memberIdDisplay', 'memberIdNormalized', 'teamId', 'teamName', 'teamIds', 'teamNames', 'teamRoles', 'role', 'isTechMember', 'accountStatus', 'lastSeenAt', 'designation', 'displayName', 'photoBase64', 'email', 'allowedViewerUids', 'requestedByName', 'approvedByName', 'addedByName', 'createdAt', 'updatedAt']) &&
         data.uid == memberUid &&
         data.workspaceId == wsId &&
         data.memberIdDisplay is string && data.memberIdDisplay.size() >= 2 && data.memberIdDisplay.size() <= 40 &&
@@ -417,6 +420,9 @@ service cloud.firestore {
         data.isTechMember is bool &&
         (!('accountStatus' in data) || data.accountStatus in ['active', 'inactive', 'suspended']) &&
         (!('lastSeenAt' in data) || data.lastSeenAt == null || data.lastSeenAt is timestamp) &&
+        (!('requestedByName' in data) || data.requestedByName == null || isStringBounded(data.requestedByName, 0, 100)) &&
+        (!('approvedByName' in data) || data.approvedByName == null || isStringBounded(data.approvedByName, 0, 100)) &&
+        (!('addedByName' in data) || data.addedByName == null || isStringBounded(data.addedByName, 0, 100)) &&
         data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 100 &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
         (!('photoBase64' in data) || data.photoBase64 == null || (data.photoBase64 is string && data.photoBase64.size() <= 260000)) &&
@@ -446,12 +452,14 @@ service cloud.firestore {
     }
 
     function isValidTask(data, wsId) {
-      return data.keys().hasOnly(['workspaceId', 'title', 'description', 'teamId', 'teamName', 'assigneeUids', 'assigneeNames', 'allowedViewerUids', 'deadlineEpochMs', 'requiredHours', 'status', 'checkpointIds', 'checkpointTitles', 'checkpointDoneFlags', 'acceptedByUids', 'acceptedAtByUid', 'requiresAcceptance', 'isPriority', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt']) &&
+      return data.keys().hasOnly(['workspaceId', 'title', 'description', 'teamId', 'teamName', 'teamIds', 'teamNames', 'assigneeUids', 'assigneeNames', 'allowedViewerUids', 'deadlineEpochMs', 'requiredHours', 'status', 'checkpointIds', 'checkpointTitles', 'checkpointDoneFlags', 'checkpointCompletedBy', 'acceptedByUids', 'acceptedAtByUid', 'requiresAcceptance', 'isPriority', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt']) &&
         data.workspaceId == wsId &&
         isStringBounded(data.title, 1, 140) &&
         isStringBounded(data.description, 0, 2000) &&
         isStringBounded(data.teamId, 1, 60) &&
-        isStringBounded(data.teamName, 1, 80) &&
+        isStringBounded(data.teamName, 1, 120) &&
+        (!('teamIds' in data) || isStringListBounded(data.teamIds, 20)) &&
+        (!('teamNames' in data) || isStringListBounded(data.teamNames, 20)) &&
         isStringListBounded(data.assigneeUids, 50) &&
         isStringListBounded(data.assigneeNames, 50) &&
         isStringListBounded(data.allowedViewerUids, 200) &&
@@ -464,6 +472,7 @@ service cloud.firestore {
         data.checkpointIds.size() == data.checkpointTitles.size() &&
         data.checkpointIds.size() == data.checkpointDoneFlags.size() &&
         (data.checkpointDoneFlags.size() == 0 || data.checkpointDoneFlags[0] is bool) &&
+        (!('checkpointCompletedBy' in data) || (data.checkpointCompletedBy is list && data.checkpointCompletedBy.size() <= 30)) &&
         (!('acceptedByUids' in data) || isStringListBounded(data.acceptedByUids, 50)) &&
         (!('acceptedAtByUid' in data) || (data.acceptedAtByUid is map && data.acceptedAtByUid.size() <= 50)) &&
         (!('requiresAcceptance' in data) || data.requiresAcceptance is bool) &&
@@ -678,14 +687,17 @@ service cloud.firestore {
 
     function isValidAnnouncement(data, wsId) {
       return data.keys().hasAll(['workspaceId', 'title', 'body', 'scope', 'targetTeamId', 'targetTeamName', 'authorUid', 'authorName', 'authorRole', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['workspaceId', 'title', 'body', 'scope', 'targetTeamId', 'targetTeamName', 'authorUid', 'authorName', 'authorRole', 'isPriorityNotice', 'targetMemberUids', 'targetMemberNames', 'seenByUids', 'fileName', 'mimeType', 'sizeBytes', 'hasInlineAttachment', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'title', 'body', 'scope', 'targetTeamId', 'targetTeamName', 'targetTeamIds', 'targetTeamNames', 'authorUid', 'authorName', 'authorRole', 'isPriorityNotice', 'targetMemberUids', 'targetMemberNames', 'seenByUids', 'fileName', 'mimeType', 'sizeBytes', 'hasInlineAttachment', 'createdAt', 'updatedAt']) &&
         data.workspaceId == wsId &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
         data.body is string && data.body.size() >= 1 && data.body.size() <= 2000 &&
         ((data.scope == 'all_teams' && data.targetTeamId == 'all') ||
           (data.scope == 'specific_team' && data.targetTeamId is string && data.targetTeamId.size() >= 1 && data.targetTeamId.size() <= 60 && data.targetTeamId != 'all' && data.targetTeamId != 'individual') ||
+          (data.scope == 'multi_team' && data.targetTeamId is string && data.targetTeamId.size() >= 1 && data.targetTeamId.size() <= 60 && ('targetTeamIds' in data) && isStringListBounded(data.targetTeamIds, 20) && data.targetTeamIds.size() >= 1) ||
           (data.scope == 'individual' && data.targetTeamId == 'individual' && ('targetMemberUids' in data) && data.targetMemberUids is list && data.targetMemberUids.size() >= 1 && data.targetMemberUids.size() <= 200)) &&
-        data.targetTeamName is string && data.targetTeamName.size() >= 1 && data.targetTeamName.size() <= 120 &&
+        data.targetTeamName is string && data.targetTeamName.size() >= 1 && data.targetTeamName.size() <= 160 &&
+        (!('targetTeamIds' in data) || isStringListBounded(data.targetTeamIds, 20)) &&
+        (!('targetTeamNames' in data) || isStringListBounded(data.targetTeamNames, 20)) &&
         data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
         data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 100 &&
         data.authorRole in ['owner', 'admin', 'core', 'team_head', 'leader', 'member'] &&
@@ -976,12 +988,18 @@ service cloud.firestore {
           isValidWorkspaceId(workspaceId) &&
           isValidId(taskId) &&
           (isWorkspaceAdminOrOwner(workspaceId) ||
-            (isWorkspaceMember(workspaceId) && inMemberTeam(workspaceId, existing().teamId)));
+            (isWorkspaceMember(workspaceId) && (
+              inMemberTeam(workspaceId, existing().teamId) ||
+              request.auth.uid in existing().allowedViewerUids
+            )));
 
         allow list: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
           (isWorkspaceAdminOrOwner(workspaceId) ||
-            (isWorkspaceMember(workspaceId) && inMemberTeam(workspaceId, resource.data.teamId)));
+            (isWorkspaceMember(workspaceId) && (
+              inMemberTeam(workspaceId, resource.data.teamId) ||
+              request.auth.uid in resource.data.allowedViewerUids
+            )));
 
         allow create: if isSignedIn() &&
           isValidWorkspaceId(workspaceId) &&
@@ -1005,19 +1023,20 @@ service cloud.firestore {
             ((!('isPriority' in incoming()) && !('isPriority' in existing())) ||
               (('isPriority' in incoming()) && ('isPriority' in existing()) && incoming().isPriority == existing().isPriority) ||
               (!('isPriority' in existing()) && incoming().isPriority == false)) &&
-            (isWorkspaceMember(workspaceId) &&
-              inMemberTeam(workspaceId, existing().teamId) && (
-                (incoming().teamId == existing().teamId &&
-                  memberRoleForTeam(workspaceId, existing().teamId) in ['core', 'team_head', 'leader']) ||
-                ((incoming().diff(existing()).affectedKeys().hasOnly(['checkpointDoneFlags', 'status', 'updatedAt']) ||
+            (isWorkspaceMember(workspaceId) && (
+              (inMemberTeam(workspaceId, existing().teamId) &&
+                incoming().teamId == existing().teamId &&
+                memberRoleForTeam(workspaceId, existing().teamId) in ['core', 'team_head', 'leader']) ||
+              ((inMemberTeam(workspaceId, existing().teamId) || request.auth.uid in existing().allowedViewerUids) &&
+                (incoming().diff(existing()).affectedKeys().hasOnly(['checkpointDoneFlags', 'checkpointCompletedBy', 'status', 'updatedAt']) ||
+                  incoming().diff(existing()).affectedKeys().hasOnly(['checkpointDoneFlags', 'status', 'updatedAt']) ||
                   (incoming().diff(existing()).affectedKeys().hasOnly(['acceptedByUids', 'acceptedAtByUid', 'status', 'updatedAt']) &&
                     ('acceptedByUids' in incoming()) &&
                     (request.auth.uid in incoming().acceptedByUids) &&
                     incoming().status != 'completed')) &&
-                  existing().status != 'completed' &&
-                  (existing().assigneeUids.size() == 0 || request.auth.uid in existing().assigneeUids) &&
-                  memberRoleForTeam(workspaceId, existing().teamId) == 'member')
-              ))
+                existing().status != 'completed' &&
+                (existing().assigneeUids.size() == 0 || request.auth.uid in existing().assigneeUids))
+            ))
           ) &&
           isValidTask(incoming(), workspaceId);
 
@@ -1272,6 +1291,10 @@ service cloud.firestore {
             (isWorkspaceMember(workspaceId) &&
               incoming().type in ['task', 'meeting', 'meeting_request', 'announcement', 'notice', 'member_request', 'leave_request'] &&
               isUidWorkspaceAdminOrOwner(workspaceId, incoming().recipientUid)) ||
+            (isWorkspaceMember(workspaceId) &&
+              incoming().type == 'system' &&
+              exists(/databases/$(database)/documents/systemConfig/global) &&
+              incoming().recipientUid == get(/databases/$(database)/documents/systemConfig/global).data.ownerUid) ||
             incoming().recipientUid == request.auth.uid
           );
 

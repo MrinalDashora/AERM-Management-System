@@ -66,6 +66,9 @@ export interface WorkspaceMembership {
   photoBase64?: string | null;
   email: string;
   allowedViewerUids: string[];
+  requestedByName?: string;
+  approvedByName?: string;
+  addedByName?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -83,6 +86,9 @@ export interface MemberSlot {
   assignedEmail?: string | null;
   claimedByUid: string;
   createdByUid: string;
+  createdByName?: string;
+  requestedByName?: string;
+  approvedByName?: string;
   workspaceAdminUids: string[];
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
@@ -109,6 +115,8 @@ export interface WorkspaceTask {
   description: string;
   teamId: string;
   teamName: string;
+  teamIds?: string[];
+  teamNames?: string[];
   assigneeUids: string[];
   assigneeNames: string[];
   allowedViewerUids: string[];
@@ -118,6 +126,7 @@ export interface WorkspaceTask {
   checkpointIds: string[];
   checkpointTitles: string[];
   checkpointDoneFlags: boolean[];
+  checkpointCompletedBy?: string[];
   acceptedByUids?: string[];
   acceptedAtByUid?: Record<string, number>;
   requiresAcceptance?: boolean;
@@ -228,9 +237,11 @@ export interface WorkspaceAnnouncement {
   workspaceId: string;
   title: string;
   body: string;
-  scope: 'all_teams' | 'specific_team' | 'individual';
+  scope: 'all_teams' | 'specific_team' | 'multi_team' | 'individual';
   targetTeamId: string;
   targetTeamName: string;
+  targetTeamIds?: string[];
+  targetTeamNames?: string[];
   authorUid: string;
   authorName: string;
   authorRole: MemberRole;

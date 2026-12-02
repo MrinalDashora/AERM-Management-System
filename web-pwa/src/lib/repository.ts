@@ -70,6 +70,53 @@ async function resolveOwnerUid(sysConfig: SystemConfig | null): Promise<string> 
   }
 }
 
+/**
+ * Owner-exclusive live activity alert: notifies ONLY the Organization Owner whenever
+ * any other member or admin updates profile/DOB, clears a checkpoint, changes account status,
+ * allots/updates teams, or adds/removes members — always naming who performed the action.
+ */
+async function notifyOwnerActivity(params: {
+  title: string;
+  body: string;
+  teamId?: string;
+  referenceId?: string;
+  sysConfig?: SystemConfig | null;
+}): Promise<void> {
+  try {
+    const actorUid = auth?.currentUser?.uid;
+    if (!actorUid) return;
+    const ownerUid = await resolveOwnerUid(params.sysConfig ?? null);
+    if (!ownerUid || ownerUid === actorUid) return;
+    const notifId = randomId('ownact');
+    const safeTitle = params.title.trim().slice(0, 140) || 'Workspace Activity';
+    const safeBody = params.body.trim().slice(0, 600) || safeTitle;
+    const safeRef = (params.referenceId || '').trim().slice(0, 128);
+    await setDoc(doc(requireDb(), 'workspaces', WORKSPACE_ID, 'notifications', notifId), {
+      workspaceId: WORKSPACE_ID,
+      recipientUid: ownerUid,
+      senderUid: actorUid,
+      teamId: (params.teamId || 'executive').trim().slice(0, 60) || 'executive',
+      type: 'system',
+      title: safeTitle,
+      body: safeBody,
+      referenceId: safeRef,
+      isRead: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    void dispatchWebPush({
+      recipientUids: [ownerUid],
+      title: safeTitle,
+      body: safeBody,
+      type: 'owner_audit',
+      referenceId: safeRef,
+      notificationId: notifId,
+    });
+  } catch {
+    // Non-blocking audit alert
+  }
+}
+
 export async function dispatchWebPush(params: {
   recipientUids: string[];
   title: string;
@@ -100,6 +147,131 @@ export async function dispatchWebPush(params: {
   } catch {
     // Non-blocking: Firestore notification document is already saved
   }
+}
+
+export interface EmailDispatchOutcome {
+  sent: boolean;
+  configured: boolean;
+  error?: string;
+}
+
+export async function dispatchWorkspaceEmail(params: {
+  recipients: string[];
+  subject: string;
+  body: string;
+}): Promise<EmailDispatchOutcome> {
+  const currentUser = auth?.currentUser;
+  const cleanRecipients = Array.from(
+    new Set(
+      params.recipients
+        .map((e) => e.trim().toLowerCase())
+        .filter((e) => e.includes('@') && !/[\r\n]/.test(e))
+    )
+  ).slice(0, 100);
+  if (!currentUser || !cleanRecipients.length) {
+    return { sent: false, configured: true, error: 'No valid recipients' };
+  }
+  try {
+    const idToken = await currentUser.getIdToken();
+    const res = await fetch('/api/send-email', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        recipients: cleanRecipients,
+        subject: params.subject.replace(/[\r\n]+/g, ' ').trim().slice(0, 180),
+        body: params.body.trim().slice(0, 8000),
+      }),
+    });
+    if (res.ok) {
+      return { sent: true, configured: true };
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 503) {
+      return {
+        sent: false,
+        configured: false,
+        error: data?.error || 'Server email delivery is not configured yet.',
+      };
+    }
+    return {
+      sent: false,
+      configured: true,
+      error: data?.error || `Email server responded HTTP ${res.status}`,
+    };
+  } catch (err: unknown) {
+    return {
+      sent: false,
+      configured: true,
+      error: err instanceof Error ? err.message : 'Email request failed',
+    };
+  }
+}
+
+function buildSlotInviteEmailPayload(params: {
+  recipientEmail: string;
+  memberIdDisplay: string;
+  teamName: string;
+  role: MemberRole;
+  designation: string;
+  requestedByName?: string;
+  approvedByName?: string;
+  createdByName?: string;
+}): { subject: string; body: string } {
+  const appUrl =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://aerm-management-system-ten.vercel.app';
+  const roleLabel = ROLE_LABELS[params.role] || params.role;
+  const attributionLines: string[] = [];
+  if (params.requestedByName && params.approvedByName) {
+    attributionLines.push(`- Requested by: ${params.requestedByName}`);
+    attributionLines.push(`- Approved by: ${params.approvedByName}`);
+  } else if (params.approvedByName) {
+    attributionLines.push(`- Approved by: ${params.approvedByName}`);
+  } else if (params.createdByName) {
+    attributionLines.push(`- Added by: ${params.createdByName}`);
+  }
+  const attributionSection = attributionLines.length
+    ? `\n\nApproval & Invite Details:\n${attributionLines.join('\n')}`
+    : '';
+  return {
+    subject: `AERM Invitation: Your ID (${params.memberIdDisplay}) & Designation`,
+    body: [
+      'Welcome to AERM,',
+      '',
+      'Your profile has been pre-assigned in AERM:',
+      `- Email: ${params.recipientEmail}`,
+      `- AERM ID: ${params.memberIdDisplay}`,
+      `- Designation: ${params.designation}`,
+      `- Department / Team: ${params.teamName}`,
+      `- Role: ${roleLabel}`,
+      '',
+      `Open AERM App: ${appUrl}`,
+      '',
+      `Sign in with Google (${params.recipientEmail}), enter your AERM ID (${params.memberIdDisplay}), and activate your account.`,
+    ].join('\n') + attributionSection,
+  };
+}
+
+export async function resendMemberSlotInviteEmail(slot: MemberSlot): Promise<EmailDispatchOutcome> {
+  const email = (slot.assignedEmail || '').trim().toLowerCase();
+  if (!email.includes('@')) {
+    return { sent: false, configured: true, error: 'This invite slot has no email address.' };
+  }
+  const { subject, body } = buildSlotInviteEmailPayload({
+    recipientEmail: email,
+    memberIdDisplay: slot.memberIdDisplay,
+    teamName: slot.teamName,
+    role: slot.role,
+    designation: slot.designation || ROLE_LABELS[slot.role] || 'Member',
+    requestedByName: slot.requestedByName,
+    approvedByName: slot.approvedByName,
+    createdByName: slot.createdByName,
+  });
+  return dispatchWorkspaceEmail({ recipients: [email], subject, body });
 }
 
 // ---------------------------------------------------------------------------
@@ -230,12 +402,10 @@ export async function claimMemberSlot(params: {
       ? existingMember.get('createdAt')
       : serverTimestamp();
 
-  const batch = writeBatch(database);
-  batch.update(slotRef, {
-    claimedByUid: uid,
-    updatedAt: serverTimestamp(),
-  });
-  batch.set(memberRef, {
+  const slotRequestedBy = (slot.requestedByName || '').trim().slice(0, 100);
+  const slotApprovedBy = (slot.approvedByName || '').trim().slice(0, 100);
+  const slotCreatedBy = (slot.createdByName || '').trim().slice(0, 100);
+  const membershipDoc: Record<string, unknown> = {
     uid,
     workspaceId: WORKSPACE_ID,
     memberIdDisplay: slotDisplayId,
@@ -254,8 +424,57 @@ export async function claimMemberSlot(params: {
     allowedViewerUids,
     createdAt: createdAtValue,
     updatedAt: serverTimestamp(),
+  };
+  if (slotRequestedBy) membershipDoc.requestedByName = slotRequestedBy;
+  if (slotApprovedBy) membershipDoc.approvedByName = slotApprovedBy;
+  if (slotCreatedBy) membershipDoc.addedByName = slotCreatedBy;
+
+  const batch = writeBatch(database);
+  batch.update(slotRef, {
+    claimedByUid: uid,
+    updatedAt: serverTimestamp(),
   });
+  batch.set(memberRef, membershipDoc);
   await batch.commit();
+
+  const onboardingNote =
+    slotRequestedBy && slotApprovedBy
+      ? `Requested by ${slotRequestedBy} • Approved by ${slotApprovedBy}`
+      : slotCreatedBy
+      ? `Added by ${slotCreatedBy}`
+      : '';
+
+  if (cleanEmail.includes('@')) {
+    const appUrl =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'https://aerm-management-system-ten.vercel.app';
+    void dispatchWorkspaceEmail({
+      recipients: [cleanEmail],
+      subject: `Welcome to AERM — Account Activated (${slotDisplayId})`,
+      body: [
+        `Dear ${finalDisplayName},`,
+        '',
+        `Welcome to AERM (${slotTeamName} — ${finalDesignation}).`,
+        'Your account is now active:',
+        `- Email: ${cleanEmail}`,
+        `- AERM ID: ${slotDisplayId}`,
+        `- Department / Team: ${slotTeamName}`,
+        `- Designation: ${finalDesignation}`,
+        `- App Link: ${appUrl}`,
+        onboardingNote ? `\nOnboarding Details:\n- ${onboardingNote}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    });
+  }
+
+  void notifyOwnerActivity({
+    title: `New Member Joined: ${finalDisplayName}`,
+    body: `${finalDisplayName} (${slotDisplayId}) activated their account in ${slotTeamName}${onboardingNote ? ` • ${onboardingNote}` : ''}.`,
+    teamId: slot.teamId,
+    referenceId: uid,
+  });
 
   return {
     id: uid,
@@ -275,6 +494,9 @@ export async function claimMemberSlot(params: {
     displayName: finalDisplayName,
     email: cleanEmail.slice(0, 120),
     allowedViewerUids,
+    requestedByName: slotRequestedBy || undefined,
+    approvedByName: slotApprovedBy || undefined,
+    addedByName: slotCreatedBy || undefined,
   };
 }
 
@@ -532,6 +754,14 @@ export async function savePrivatePii(
     createdAt: existing.exists() && existing.get('createdAt') ? existing.get('createdAt') : serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
+  const actorName = input.fullName.trim() || membership.displayName || 'Member';
+  const dobNote = input.dateOfBirth.trim() ? ` (DOB: ${input.dateOfBirth.trim()})` : '';
+  void notifyOwnerActivity({
+    title: `Profile Updated: ${actorName}`,
+    body: `${actorName} updated their personal profile details${dobNote}.`,
+    teamId: membership.teamId,
+    referenceId: membership.uid,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -542,6 +772,8 @@ export async function createTask(params: {
   description: string;
   teamId: string;
   teamName: string;
+  teamIds?: string[];
+  teamNames?: string[];
   assigneeUids: string[];
   assigneeNames: string[];
   deadlineEpochMs: number;
@@ -559,25 +791,42 @@ export async function createTask(params: {
   const checkpoints = cleanCheckpoints.length ? cleanCheckpoints : ['Initial Draft', 'Review', 'Completed'];
   const cpIds = checkpoints.map((_, i) => `cp_${i + 1}`);
   const cpFlags = checkpoints.map(() => false);
+  const cpCompletedBy = checkpoints.map(() => '');
   const cleanAssignees = Array.from(new Set(params.assigneeUids)).slice(0, 50);
   const nowMs = Date.now();
   const ownerUid = await resolveOwnerUid(params.sysConfig);
 
+  const selectedTeamIds = Array.from(
+    new Set((params.teamIds && params.teamIds.length ? params.teamIds : [params.teamId]).map((t) => t.trim()).filter(Boolean))
+  ).slice(0, 30);
+  const selectedTeamNames = (params.teamNames && params.teamNames.length ? params.teamNames : [params.teamName])
+    .map((n) => n.trim())
+    .filter(Boolean)
+    .slice(0, 30);
+  const primaryTeamId = selectedTeamIds[0] || params.teamId;
+  const resolvedTeamName = (selectedTeamNames.join(', ') || params.teamName || primaryTeamId).slice(0, 120);
+
   const teamMembers = params.memberships.filter(
-    (m) => (m.accountStatus || 'active') !== 'suspended' && (belongsToTeam(m, params.teamId) || cleanAssignees.includes(m.uid))
+    (m) =>
+      (m.accountStatus || 'active') !== 'suspended' &&
+      (selectedTeamIds.some((tid) => belongsToTeam(m, tid)) || cleanAssignees.includes(m.uid))
   );
   const ownerPoolUids = params.memberships
     .filter((m) => m.role === 'owner' || m.email.toLowerCase() === DESIGNATED_OWNER_EMAIL)
     .map((m) => m.uid);
-  const viewers = Array.from(new Set([...teamMembers.map((m) => m.uid), ...cleanAssignees, ...ownerPoolUids, uid])).slice(0, 200);
+  const viewers = Array.from(
+    new Set([...teamMembers.map((m) => m.uid), ...cleanAssignees, ...ownerPoolUids, ...(ownerUid ? [ownerUid] : []), uid])
+  ).slice(0, 200);
 
   const batch = writeBatch(database);
   batch.set(doc(database, 'workspaces', WORKSPACE_ID, 'tasks', taskId), {
     workspaceId: WORKSPACE_ID,
     title: params.title.trim().slice(0, 140),
     description: params.description.trim().slice(0, 2000),
-    teamId: params.teamId,
-    teamName: params.teamName,
+    teamId: primaryTeamId,
+    teamName: resolvedTeamName,
+    teamIds: selectedTeamIds,
+    teamNames: selectedTeamNames,
     assigneeUids: cleanAssignees,
     assigneeNames: params.assigneeNames.slice(0, 50),
     allowedViewerUids: viewers,
@@ -587,6 +836,7 @@ export async function createTask(params: {
     checkpointIds: cpIds,
     checkpointTitles: checkpoints,
     checkpointDoneFlags: cpFlags,
+    checkpointCompletedBy: cpCompletedBy,
     acceptedByUids: params.isPriority ? cleanAssignees : [],
     acceptedAtByUid: params.isPriority ? Object.fromEntries(cleanAssignees.map((id) => [id, nowMs])) : {},
     requiresAcceptance: !params.isPriority,
@@ -602,9 +852,9 @@ export async function createTask(params: {
   ).slice(0, 450);
 
   const notifTitle = params.isPriority
-    ? `PRIORITY Task (${params.teamName}): ${params.title.trim()}`.slice(0, 140)
-    : `New Task Request (${params.teamName}): ${params.title.trim()}`.slice(0, 140);
-  const assigneeLabel = params.assigneeNames.length ? params.assigneeNames.join(', ') : params.teamName;
+    ? `PRIORITY Task (${resolvedTeamName}): ${params.title.trim()}`.slice(0, 140)
+    : `New Task Request (${resolvedTeamName}): ${params.title.trim()}`.slice(0, 140);
+  const assigneeLabel = params.assigneeNames.length ? params.assigneeNames.join(', ') : resolvedTeamName;
   const notifBody = params.isPriority
     ? `Priority task auto-accepted in Ongoing • Assigned to: ${assigneeLabel} • By ${params.createdByName}`.slice(0, 600)
     : `Assigned to: ${assigneeLabel} • By ${params.createdByName}. Tap to accept.`.slice(0, 600);
@@ -615,7 +865,7 @@ export async function createTask(params: {
       workspaceId: WORKSPACE_ID,
       recipientUid,
       senderUid: uid,
-      teamId: params.teamId,
+      teamId: primaryTeamId,
       type: 'task',
       title: notifTitle,
       body: notifBody,
@@ -635,6 +885,30 @@ export async function createTask(params: {
     referenceId: taskId,
     notificationId: `task_${taskId}`,
   });
+  const taskEmails = Array.from(
+    new Set(
+      params.allMembers
+        .filter((m) => targetUids.includes(m.uid) && m.accountStatus !== 'suspended' && m.email?.includes('@'))
+        .map((m) => m.email.trim().toLowerCase())
+    )
+  );
+  if (taskEmails.length) {
+    const dueStr = params.deadlineEpochMs > 0 ? new Date(params.deadlineEpochMs).toLocaleString() : 'Not specified';
+    void dispatchWorkspaceEmail({
+      recipients: taskEmails,
+      subject: notifTitle,
+      body: [
+        `Task: ${params.title.trim()}`,
+        `Department: ${resolvedTeamName}`,
+        `Assigned to: ${assigneeLabel}`,
+        `Created by: ${params.createdByName}`,
+        `Deadline: ${dueStr}`,
+        params.description.trim() ? `\nDetails:\n${params.description.trim()}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    });
+  }
   return taskId;
 }
 
@@ -690,10 +964,18 @@ export async function acceptTask(
   }
 }
 
-export async function toggleTaskCheckpoint(task: WorkspaceTask, index: number): Promise<void> {
+export async function toggleTaskCheckpoint(
+  task: WorkspaceTask,
+  index: number,
+  actorName?: string
+): Promise<void> {
   requireUid();
   const database = requireDb();
   const taskRef = doc(database, 'workspaces', WORKSPACE_ID, 'tasks', task.id);
+  const cleanActor = (actorName || auth?.currentUser?.displayName || 'Member').trim().slice(0, 80);
+  let nextDone = false;
+  let cpTitle = `Checkpoint ${index + 1}`;
+  let nextStatus = 'ongoing';
   await runTransaction(database, async (tx) => {
     const snap = await tx.get(taskRef);
     if (!snap.exists()) throw new Error('Task not found.');
@@ -702,14 +984,27 @@ export async function toggleTaskCheckpoint(task: WorkspaceTask, index: number): 
     const expectedLen = Math.max(titles.length, (cur.checkpointDoneFlags || []).length);
     if (index < 0 || index >= expectedLen) return;
     const flags = Array.from({ length: expectedLen }, (_, i) => Boolean(cur.checkpointDoneFlags?.[i]));
+    const completedBy = Array.from({ length: expectedLen }, (_, i) =>
+      String(cur.checkpointCompletedBy?.[i] || '')
+    );
     flags[index] = !flags[index];
+    nextDone = flags[index];
+    cpTitle = titles[index] || cpTitle;
+    completedBy[index] = flags[index] ? cleanActor : '';
     const doneCount = flags.filter(Boolean).length;
-    const status = doneCount === 0 ? 'not_started' : doneCount === flags.length ? 'completed' : 'ongoing';
+    nextStatus = doneCount === 0 ? 'not_started' : doneCount === flags.length ? 'completed' : 'ongoing';
     tx.update(taskRef, {
       checkpointDoneFlags: flags,
-      status,
+      checkpointCompletedBy: completedBy,
+      status: nextStatus,
       updatedAt: serverTimestamp(),
     });
+  });
+  void notifyOwnerActivity({
+    title: `Checkpoint ${nextDone ? 'Cleared' : 'Updated'}: ${task.title}`,
+    body: `${cleanActor} ${nextDone ? 'cleared' : 'reopened'} '${cpTitle}' on '${task.title}'.`,
+    teamId: task.teamId,
+    referenceId: task.id,
   });
 }
 
@@ -724,9 +1019,11 @@ export async function deleteTask(taskId: string): Promise<void> {
 export async function createAnnouncementOrNotice(params: {
   title: string;
   body: string;
-  scope: 'all_teams' | 'specific_team' | 'individual';
+  scope: 'all_teams' | 'specific_team' | 'multi_team' | 'individual';
   targetTeamId: string;
   targetTeamName: string;
+  targetTeamIds?: string[];
+  targetTeamNames?: string[];
   targetMemberUids: string[];
   targetMemberNames: string[];
   isPriorityNotice: boolean;
@@ -757,18 +1054,43 @@ export async function createAnnouncementOrNotice(params: {
     }
   }
 
+  const cleanMultiIds = Array.from(
+    new Set((params.targetTeamIds || []).map((t) => t.trim()).filter((t) => t && t !== 'all' && t !== 'executive'))
+  ).slice(0, 30);
+  const cleanMultiNames = (params.targetTeamNames || []).map((n) => n.trim()).filter(Boolean).slice(0, 30);
+
+  const effectiveScope: 'all_teams' | 'specific_team' | 'multi_team' | 'individual' =
+    params.scope === 'multi_team'
+      ? cleanMultiIds.length > 1
+        ? 'multi_team'
+        : cleanMultiIds.length === 1
+        ? 'specific_team'
+        : 'all_teams'
+      : params.scope;
+
+  const resolvedTargetTeamId =
+    effectiveScope === 'all_teams'
+      ? 'all'
+      : effectiveScope === 'individual'
+      ? 'individual'
+      : effectiveScope === 'multi_team'
+      ? cleanMultiIds[0] || 'multi'
+      : cleanMultiIds[0] || params.targetTeamId;
+
+  const resolvedTargetTeamName =
+    effectiveScope === 'all_teams'
+      ? 'All Teams'
+      : effectiveScope === 'multi_team'
+      ? (cleanMultiNames.join(', ') || `${cleanMultiIds.length} Teams`).slice(0, 160)
+      : (cleanMultiNames[0] || params.targetTeamName || 'Team').trim().slice(0, 160);
+
   const payload: Record<string, unknown> = {
     workspaceId: WORKSPACE_ID,
     title: params.title.trim().slice(0, 140),
     body: params.body.trim().slice(0, 2000),
-    scope: params.scope,
-    targetTeamId:
-      params.scope === 'all_teams'
-        ? 'all'
-        : params.scope === 'individual'
-        ? 'individual'
-        : params.targetTeamId,
-    targetTeamName: params.targetTeamName.trim().slice(0, 120) || 'All Teams',
+    scope: effectiveScope,
+    targetTeamId: resolvedTargetTeamId,
+    targetTeamName: resolvedTargetTeamName,
     authorUid: uid,
     authorName: params.authorName.trim().slice(0, 100) || 'Admin',
     authorRole: params.authorRole,
@@ -779,14 +1101,26 @@ export async function createAnnouncementOrNotice(params: {
   };
 
   let targetMembers: WorkspaceMembership[] = [];
-  if (params.scope === 'individual') {
+  if (effectiveScope === 'individual') {
     const picked = Array.from(new Set(params.targetMemberUids)).slice(0, 200);
     payload.targetMemberUids = picked;
     payload.targetMemberNames = params.targetMemberNames.slice(0, 200);
     targetMembers = nonSuspended.filter((m) => picked.includes(m.uid));
-  } else if (params.scope === 'specific_team') {
+  } else if (effectiveScope === 'multi_team') {
+    payload.targetTeamIds = cleanMultiIds;
+    payload.targetTeamNames = cleanMultiNames;
     targetMembers = nonSuspended.filter(
-      (m) => belongsToTeam(m, params.targetTeamId) || m.role === 'owner' || m.role === 'admin'
+      (m) => cleanMultiIds.some((tid) => belongsToTeam(m, tid)) || m.role === 'owner' || m.role === 'admin'
+    );
+    const memberUids = Array.from(
+      new Set([...targetMembers.map((m) => m.uid), uid, ...(ownerUid ? [ownerUid] : [])])
+    ).slice(0, 200);
+    payload.targetMemberUids = memberUids;
+  } else if (effectiveScope === 'specific_team') {
+    payload.targetTeamIds = [resolvedTargetTeamId];
+    payload.targetTeamNames = [resolvedTargetTeamName];
+    targetMembers = nonSuspended.filter(
+      (m) => belongsToTeam(m, resolvedTargetTeamId) || m.role === 'owner' || m.role === 'admin'
     );
   } else {
     targetMembers = nonSuspended;
@@ -856,6 +1190,27 @@ export async function createAnnouncementOrNotice(params: {
     referenceId: annId,
     notificationId: `${notifType}_${annId}`,
   });
+  const annEmails = Array.from(
+    new Set(
+      nonSuspended
+        .filter((m) => finalNotifUids.includes(m.uid) && m.email?.includes('@'))
+        .map((m) => m.email.trim().toLowerCase())
+    )
+  );
+  if (annEmails.length) {
+    void dispatchWorkspaceEmail({
+      recipients: annEmails,
+      subject: notifTitle,
+      body: [
+        params.title.trim(),
+        '',
+        params.body.trim(),
+        '',
+        `Posted by: ${params.authorName}`,
+        `Audience: ${resolvedTargetTeamName}`,
+      ].join('\n'),
+    });
+  }
   return annId;
 }
 
@@ -1091,6 +1446,31 @@ export async function scheduleMeeting(params: {
     referenceId: meetingId,
     notificationId: `meet_${meetingId}`,
   });
+  const meetingEmails = Array.from(
+    new Set(
+      nonSuspended
+        .filter((m) => notifUids.includes(m.uid) && m.email?.includes('@'))
+        .map((m) => m.email.trim().toLowerCase())
+    )
+  );
+  if (meetingEmails.length) {
+    const whenStr = params.scheduledAtEpochMs > 0 ? new Date(params.scheduledAtEpochMs).toLocaleString() : 'TBD';
+    void dispatchWorkspaceEmail({
+      recipients: meetingEmails,
+      subject: `Meeting Invite: ${params.subject.trim()}`,
+      body: [
+        `Meeting: ${params.subject.trim()}`,
+        `Organizer: ${params.organizerName}`,
+        `Participants: ${resolvedTeamLabel}`,
+        `Date & Time: ${whenStr}`,
+        `Platform: ${params.platform}`,
+        params.meetingLink.trim() ? `Join Link: ${params.meetingLink.trim()}` : '',
+        params.description.trim() ? `\nAgenda:\n${params.description.trim()}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    });
+  }
   return meetingId;
 }
 
@@ -1455,6 +1835,15 @@ export async function resolveLeaveRequest(params: {
   });
   await batch.commit();
   void dispatchWebPush({ recipientUids: targets, title, body, type: 'leave_request', referenceId: params.request.id });
+  const applicantSnap = await getDoc(doc(database, 'workspaces', WORKSPACE_ID, 'memberships', params.request.uid)).catch(() => null);
+  const applicantEmail = String(applicantSnap?.get('email') || '').trim().toLowerCase();
+  if (applicantEmail.includes('@')) {
+    void dispatchWorkspaceEmail({
+      recipients: [applicantEmail],
+      subject: `${title} (${params.request.startDateKey} to ${params.request.endDateKey})`,
+      body: `Hello ${params.request.displayName},\n\n${body}`,
+    });
+  }
 }
 
 export async function cancelLeaveRequest(requestId: string, actorName: string): Promise<void> {
@@ -1510,13 +1899,34 @@ export async function saveWorkspaceTeams(
 
 export async function updateMemberAccountStatus(
   memberUid: string,
-  status: AccountStatus
+  status: AccountStatus,
+  meta?: { memberName?: string; actorName?: string; teamId?: string }
 ): Promise<void> {
   requireUid();
   await updateDoc(doc(requireDb(), 'workspaces', WORKSPACE_ID, 'memberships', memberUid), {
     accountStatus: status,
     updatedAt: serverTimestamp(),
   });
+  const actor = (meta?.actorName || auth?.currentUser?.displayName || 'Admin').trim();
+  const target = (meta?.memberName || memberUid).trim();
+  const verb = status === 'active' ? 'Activated' : status === 'suspended' ? 'Suspended' : 'Inactivated';
+  void notifyOwnerActivity({
+    title: `Member ${verb}: ${target}`,
+    body: `${actor} marked ${target} as ${status.toUpperCase()}.`,
+    teamId: meta?.teamId,
+    referenceId: memberUid,
+  });
+  if (status !== 'suspended') {
+    const memberSnap = await getDoc(doc(requireDb(), 'workspaces', WORKSPACE_ID, 'memberships', memberUid)).catch(() => null);
+    const memberEmail = String(memberSnap?.get('email') || '').trim().toLowerCase();
+    if (memberEmail.includes('@')) {
+      void dispatchWorkspaceEmail({
+        recipients: [memberEmail],
+        subject: `AERM Account Status Updated: ${verb}`,
+        body: `Hello ${target},\n\nYour AERM account status has been updated to ${status.toUpperCase()} by ${actor}.`,
+      });
+    }
+  }
 }
 
 export async function updateMemberRoleAndTeam(params: {
@@ -1528,6 +1938,7 @@ export async function updateMemberRoleAndTeam(params: {
   teamNames?: string[];
   teamRoles?: Record<string, MemberRole>;
   designation: string;
+  actorName?: string;
 }): Promise<void> {
   requireUid();
   const isOrgWide = params.role === 'owner' || params.role === 'admin' || params.role === 'core';
@@ -1567,6 +1978,20 @@ export async function updateMemberRoleAndTeam(params: {
     designation: params.designation.trim().slice(0, 100) || params.member.designation,
     updatedAt: serverTimestamp(),
   });
+  const actor = (params.actorName || auth?.currentUser?.displayName || 'Admin').trim();
+  void notifyOwnerActivity({
+    title: `Team / Role Updated: ${params.member.displayName}`,
+    body: `${actor} updated ${params.member.displayName} → ${finalTeamNames.join(', ')} (${ROLE_LABELS[resolvedTopRole] || resolvedTopRole}).`,
+    teamId: finalTeamIds[0] || params.teamId,
+    referenceId: params.member.uid,
+  });
+  if (params.member.accountStatus !== 'suspended' && params.member.email?.includes('@')) {
+    void dispatchWorkspaceEmail({
+      recipients: [params.member.email],
+      subject: `AERM Team / Role Updated (${finalTeamNames.join(', ')})`,
+      body: `Hello ${params.member.displayName},\n\n${actor} updated your AERM assignment:\n- Departments: ${finalTeamNames.join(', ')}\n- Role: ${ROLE_LABELS[resolvedTopRole] || resolvedTopRole}\n- Designation: ${params.designation.trim() || params.member.designation}`,
+    });
+  }
 }
 
 export async function createMemberSlot(params: {
@@ -1578,31 +2003,78 @@ export async function createMemberSlot(params: {
   assignedEmail: string;
   isTechMember: boolean;
   workspaceAdminUids: string[];
-}): Promise<void> {
+  actorName?: string;
+  requestedByName?: string;
+  approvedByName?: string;
+}): Promise<EmailDispatchOutcome | null> {
   const uid = requireUid();
   const normalized = params.rawMemberId.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
   if (normalized.length < 2) throw new Error('Member ID must be at least 2 alphanumeric characters.');
-  await setDoc(doc(requireDb(), 'workspaces', WORKSPACE_ID, 'memberSlots', normalized), {
+  const actor = (params.actorName || auth?.currentUser?.displayName || 'Admin').trim().slice(0, 100);
+  const cleanRequestedBy = (params.requestedByName || '').trim().slice(0, 100);
+  const cleanApprovedBy = (params.approvedByName || '').trim().slice(0, 100);
+  const cleanEmail = params.assignedEmail.trim().toLowerCase();
+  const cleanDesig = params.designation.trim().slice(0, 100) || ROLE_LABELS[params.role] || 'Member';
+
+  const slotDoc: Record<string, unknown> = {
     workspaceId: WORKSPACE_ID,
     memberIdDisplay: params.rawMemberId.trim().slice(0, 40),
     memberIdNormalized: normalized,
     teamId: params.teamId,
     teamName: params.teamName,
     role: params.role,
-    designation: params.designation.trim().slice(0, 100) || 'Member',
+    designation: cleanDesig,
     isTechMember: params.isTechMember,
-    assignedEmail: params.assignedEmail.trim().toLowerCase() || null,
+    assignedEmail: cleanEmail || null,
     claimedByUid: '',
     createdByUid: uid,
+    createdByName: actor,
     workspaceAdminUids: params.workspaceAdminUids.slice(0, 50),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
+  };
+  if (cleanRequestedBy) slotDoc.requestedByName = cleanRequestedBy;
+  if (cleanApprovedBy) slotDoc.approvedByName = cleanApprovedBy;
+
+  await setDoc(doc(requireDb(), 'workspaces', WORKSPACE_ID, 'memberSlots', normalized), slotDoc);
+
+  const ownerNote =
+    cleanRequestedBy && cleanApprovedBy
+      ? `${cleanApprovedBy} approved & added ${params.rawMemberId.trim()} (${ROLE_LABELS[params.role] || params.role} • ${params.teamName})${cleanEmail ? ` for ${cleanEmail}` : ''} — Requested by ${cleanRequestedBy}.`
+      : `${actor} added member ID ${params.rawMemberId.trim()} (${ROLE_LABELS[params.role] || params.role} • ${params.teamName})${cleanEmail ? ` for ${cleanEmail}` : ''}.`;
+
+  void notifyOwnerActivity({
+    title: cleanRequestedBy ? `Member Approved: ${params.rawMemberId.trim()}` : `Member Added: ${params.rawMemberId.trim()}`,
+    body: ownerNote,
+    teamId: params.teamId,
+    referenceId: normalized,
   });
+
+  if (cleanEmail.includes('@')) {
+    const { subject, body } = buildSlotInviteEmailPayload({
+      recipientEmail: cleanEmail,
+      memberIdDisplay: params.rawMemberId.trim().slice(0, 40),
+      teamName: params.teamName,
+      role: params.role,
+      designation: cleanDesig,
+      requestedByName: cleanRequestedBy || undefined,
+      approvedByName: cleanApprovedBy || undefined,
+      createdByName: actor,
+    });
+    return dispatchWorkspaceEmail({ recipients: [cleanEmail], subject, body });
+  }
+  return null;
 }
 
-export async function deleteMemberSlot(slotId: string): Promise<void> {
+export async function deleteMemberSlot(slotId: string, actorName?: string): Promise<void> {
   requireUid();
   await deleteDoc(doc(requireDb(), 'workspaces', WORKSPACE_ID, 'memberSlots', slotId));
+  const actor = (actorName || auth?.currentUser?.displayName || 'Admin').trim();
+  void notifyOwnerActivity({
+    title: `Member Invite Removed: ${slotId}`,
+    body: `${actor} removed member invite slot ${slotId}.`,
+    referenceId: slotId,
+  });
 }
 
 export async function resolveMemberJoinRequest(params: {
@@ -1611,11 +2083,15 @@ export async function resolveMemberJoinRequest(params: {
   reviewerName: string;
   workspaceAdminUids: string[];
   sysConfig: SystemConfig | null;
-}): Promise<void> {
+}): Promise<EmailDispatchOutcome | null> {
   const reviewerUid = requireUid();
   const database = requireDb();
+  const cleanReviewer = params.reviewerName.trim().slice(0, 100) || 'Admin';
+  const cleanRequester = (params.request.requestedByName || 'Department Head').trim().slice(0, 100);
+  let emailOutcome: EmailDispatchOutcome | null = null;
+
   if (params.approve) {
-    await createMemberSlot({
+    emailOutcome = await createMemberSlot({
       rawMemberId: params.request.memberIdDisplay,
       teamId: params.request.teamId,
       teamName: params.request.teamName,
@@ -1624,12 +2100,15 @@ export async function resolveMemberJoinRequest(params: {
       assignedEmail: params.request.assignedEmail,
       isTechMember: false,
       workspaceAdminUids: params.workspaceAdminUids,
+      actorName: cleanReviewer,
+      requestedByName: cleanRequester,
+      approvedByName: cleanReviewer,
     });
   }
   await updateDoc(doc(database, 'workspaces', WORKSPACE_ID, 'memberRequests', params.request.id), {
     status: params.approve ? 'approved' : 'rejected',
     reviewedByUid: reviewerUid,
-    reviewedByName: params.reviewerName.trim().slice(0, 100),
+    reviewedByName: cleanReviewer,
     reviewedAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -1637,8 +2116,8 @@ export async function resolveMemberJoinRequest(params: {
   const targets = Array.from(
     new Set([params.request.requestedByUid, ownerUid].filter((id) => Boolean(id) && id !== reviewerUid))
   );
-  const title = `${params.approve ? 'Member Request Approved' : 'Member Request Declined'}: ${params.request.memberIdDisplay}`.slice(0, 140);
-  const body = `${params.reviewerName} ${params.approve ? 'approved' : 'declined'} ${params.request.memberIdDisplay} (${params.request.teamName}).`.slice(0, 600);
+  const title = `${params.approve ? 'Member Approved' : 'Member Request Declined'}: ${params.request.memberIdDisplay}`.slice(0, 140);
+  const body = `${cleanReviewer} ${params.approve ? 'approved' : 'declined'} ${params.request.memberIdDisplay} (${params.request.teamName}) • Requested by ${cleanRequester}.`.slice(0, 600);
   for (const recipientUid of targets) {
     await setDoc(doc(database, 'workspaces', WORKSPACE_ID, 'notifications', randomId('memreq')), {
       workspaceId: WORKSPACE_ID,
@@ -1657,6 +2136,19 @@ export async function resolveMemberJoinRequest(params: {
   if (targets.length) {
     void dispatchWebPush({ recipientUids: targets, title, body, type: 'member_request', referenceId: params.request.id });
   }
+  if (params.request.requestedByUid) {
+    const reqSnap = await getDoc(doc(database, 'workspaces', WORKSPACE_ID, 'memberships', params.request.requestedByUid)).catch(() => null);
+    const reqEmail = String(reqSnap?.get('email') || '').trim().toLowerCase();
+    if (reqEmail.includes('@')) {
+      const statusWord = params.approve ? 'Approved' : 'Declined';
+      void dispatchWorkspaceEmail({
+        recipients: [reqEmail],
+        subject: `Member Request ${statusWord}: ${params.request.memberIdDisplay}`,
+        body: `Hello ${cleanRequester},\n\nYour member request for ${params.request.assignedEmail} (ID: ${params.request.memberIdDisplay}, ${params.request.teamName}) was ${statusWord}.\n- Requested by: ${cleanRequester}\n- ${statusWord} by: ${cleanReviewer}`,
+      });
+    }
+  }
+  return emailOutcome;
 }
 
 export async function updateMaintenanceMode(enabled: boolean, message: string): Promise<void> {

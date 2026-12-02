@@ -34,6 +34,9 @@ object AermNotificationManager {
     const val CHANNEL_TASK_DEADLINES = "aerm_task_deadlines"
     const val CHANNEL_MEETING_REMINDERS = "aerm_meeting_reminders"
 
+    const val EXTRA_NOTIF_TYPE = "aerm_extra_notif_type"
+    const val EXTRA_REFERENCE_ID = "aerm_extra_reference_id"
+
     private const val TAG_TASK_REMINDER = "aerm_task_deadline_reminder"
     private const val TAG_MEETING_REMINDER = "aerm_meeting_reminder"
     private const val UNIQUE_BG_SYNC = "aerm_bg_notif_sync"
@@ -125,13 +128,17 @@ object AermNotificationManager {
         channelId: String,
         notificationKey: String,
         title: String,
-        body: String
+        body: String,
+        notifType: String = "",
+        referenceId: String = ""
     ) {
         ensureChannels(context)
         if (!hasNotificationPermission(context)) return
 
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            if (notifType.isNotBlank()) putExtra(EXTRA_NOTIF_TYPE, notifType.trim())
+            if (referenceId.isNotBlank()) putExtra(EXTRA_REFERENCE_ID, referenceId.trim())
         }
         val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -145,14 +152,38 @@ object AermNotificationManager {
             pendingFlags
         )
 
+        val categoryLabel = when (notifType.trim().lowercase()) {
+            "task", "task_deadline" -> "Tasks"
+            "meeting", "meeting_request" -> "Meetings"
+            "notice" -> "Priority Notice"
+            "announcement" -> "Announcement"
+            "leave_request" -> "Leave"
+            "member_request" -> "Admin"
+            else -> "AMS"
+        }
+
         val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val safeTitle = title.ifBlank { "AMS Update" }
         val notification = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(title.ifBlank { "AERM Update" })
+            .setColor(0xFF1A56DB.toInt())
+            .setSubText(categoryLabel)
+            .setContentTitle(safeTitle)
             .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setStyle(
+                NotificationCompat.BigTextStyle()
+                    .setBigContentTitle(safeTitle)
+                    .bigText(body)
+                    .setSummaryText("AMS • $categoryLabel")
+            )
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setCategory(
+                when (notifType.trim().lowercase()) {
+                    "meeting", "meeting_request" -> NotificationCompat.CATEGORY_EVENT
+                    "task_deadline" -> NotificationCompat.CATEGORY_REMINDER
+                    else -> NotificationCompat.CATEGORY_MESSAGE
+                }
+            )
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setSound(soundUri)
             .setVibrate(longArrayOf(0L, 220L, 120L, 220L))
@@ -202,7 +233,9 @@ object AermNotificationManager {
                         channelId = CHANNEL_TASK_DEADLINES,
                         notifKey = "task_24h_${task.id}",
                         title = if (includeAllTasksForOwner) "Task due in 24h (${task.teamName})" else "24 hours left to submit task",
-                        body = "$priorityTag${task.title} (${task.teamName}) is due in 24 hours$assigneesNote."
+                        body = "$priorityTag${task.title} (${task.teamName}) is due in 24 hours$assigneesNote.",
+                        notifType = "task",
+                        referenceId = task.id
                     )
                 } else {
                     wm.cancelUniqueWork("task_24h_${task.id}")
@@ -218,7 +251,9 @@ object AermNotificationManager {
                         channelId = CHANNEL_TASK_DEADLINES,
                         notifKey = "task_12h_${task.id}",
                         title = if (includeAllTasksForOwner) "Task due in 12h (${task.teamName})" else "12 hours left to submit task",
-                        body = "$priorityTag${task.title} (${task.teamName}) is due in 12 hours$assigneesNote."
+                        body = "$priorityTag${task.title} (${task.teamName}) is due in 12 hours$assigneesNote.",
+                        notifType = "task",
+                        referenceId = task.id
                     )
                 } else {
                     wm.cancelUniqueWork("task_12h_${task.id}")
@@ -259,7 +294,9 @@ object AermNotificationManager {
                     channelId = CHANNEL_MEETING_REMINDERS,
                     notifKey = "meeting_30m_${meeting.id}",
                     title = "Meeting in 30 minutes",
-                    body = "${meeting.subject} (${meeting.audienceSummary()}) starts in 30 minutes."
+                    body = "${meeting.subject} (${meeting.audienceSummary()}) starts in 30 minutes.",
+                    notifType = "meeting",
+                    referenceId = meeting.id
                 )
             } else {
                 wm.cancelUniqueWork("meeting_30m_${meeting.id}")
@@ -317,13 +354,17 @@ object AermNotificationManager {
         channelId: String,
         notifKey: String,
         title: String,
-        body: String
+        body: String,
+        notifType: String = "",
+        referenceId: String = ""
     ) {
         val input = Data.Builder()
             .putString(ReminderNotificationWorker.KEY_CHANNEL_ID, channelId)
             .putString(ReminderNotificationWorker.KEY_NOTIF_KEY, notifKey)
             .putString(ReminderNotificationWorker.KEY_TITLE, title)
             .putString(ReminderNotificationWorker.KEY_BODY, body)
+            .putString(ReminderNotificationWorker.KEY_NOTIF_TYPE, notifType)
+            .putString(ReminderNotificationWorker.KEY_REFERENCE_ID, referenceId)
             .build()
 
         val request = OneTimeWorkRequestBuilder<ReminderNotificationWorker>()

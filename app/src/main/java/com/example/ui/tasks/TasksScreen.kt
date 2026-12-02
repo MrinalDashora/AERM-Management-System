@@ -1,5 +1,7 @@
 package com.example.ui.tasks
 
+import androidx.compose.animation.animateContentSize
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -389,22 +391,16 @@ fun TasksScreen(
                                 selectedTab == TaskListTab.DONE -> placement == TaskQueuePlacement.COMPLETED
                                 else -> true
                             }
-                            val matchesTeam = effectiveFilter == "all" || task.teamId == effectiveFilter
+                            val matchesTeam = effectiveFilter == "all" || task.matchesTeam(effectiveFilter)
                             val matchesMine = !onlyMyTasks || task.isAssignedToUser(viewModel.userId)
                             matchesStatus && matchesTeam && matchesMine
                         }.sortedWith(
                             compareBy<WorkspaceTask> { task ->
-                                when (queueMap[task.id]?.placement) {
-                                    TaskQueuePlacement.PENDING_ACCEPTANCE -> 0
-                                    TaskQueuePlacement.ONGOING -> 1
-                                    TaskQueuePlacement.QUEUED -> 2
-                                    TaskQueuePlacement.COMPLETED -> 3
-                                    null -> 4
-                                }
+                                if (task.statusEnum() == TaskStatus.COMPLETED) 1 else 0
+                            }.thenBy { task ->
+                                if (task.deadlineEpochMs > 0L) task.deadlineEpochMs else Long.MAX_VALUE
                             }.thenByDescending { task ->
                                 task.isPriority
-                            }.thenBy { task ->
-                                queueMap[task.id]?.queuePosition ?: 0
                             }.thenBy { task ->
                                 task.assignedAtEpochMs()
                             }
@@ -979,6 +975,7 @@ private fun TaskSummaryCard(
         ),
         modifier = Modifier
             .fillMaxWidth()
+            .animateContentSize()
             .clickable(onClick = onClick)
             .testTag("task_card_${task.id}")
     ) {
@@ -989,10 +986,13 @@ private fun TaskSummaryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = task.teamName,
+                    text = task.displayTeamLabel(),
                     style = MaterialTheme.typography.labelMedium,
                     color = if (task.isPriority) aermColors.priorityAccent else MaterialTheme.colorScheme.primary,
-                    fontWeight = if (task.isPriority) FontWeight.Bold else FontWeight.Medium
+                    fontWeight = if (task.isPriority) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 TaskPlacementBadge(task = task, queueInfo = queueInfo)
             }
@@ -1101,7 +1101,7 @@ private fun TaskExpandableCard(
     val deadlineStr = remember(task.deadlineEpochMs) {
         SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(task.deadlineEpochMs))
     }
-    val checkpoints = remember(task.checkpointIds, task.checkpointTitles, task.checkpointDoneFlags) {
+    val checkpoints = remember(task.checkpointIds, task.checkpointTitles, task.checkpointDoneFlags, task.checkpointCompletedBy) {
         task.checkpoints()
     }
     val assigneesLabel = remember(task.assigneeNames, task.teamName) { formatAssigneesLabel(task) }
@@ -1124,6 +1124,7 @@ private fun TaskExpandableCard(
         ),
         modifier = Modifier
             .fillMaxWidth()
+            .animateContentSize()
             .clickable(onClick = onOpenDetails)
             .testTag("task_card_${task.id}")
     ) {
@@ -1134,10 +1135,13 @@ private fun TaskExpandableCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = task.teamName,
+                    text = task.displayTeamLabel(),
                     style = MaterialTheme.typography.labelLarge,
                     color = if (task.isPriority) aermColors.priorityAccent else MaterialTheme.colorScheme.primary,
-                    fontWeight = if (task.isPriority) FontWeight.Bold else FontWeight.SemiBold
+                    fontWeight = if (task.isPriority) FontWeight.Bold else FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1346,12 +1350,22 @@ private fun TaskExpandableCard(
                         enabled = canToggleCheckpoints,
                         onCheckedChange = { onToggleCheckpoint(idx, it) }
                     )
-                    Text(
-                        text = cp.title,
-                        style = MaterialTheme.typography.bodyMedium,
-                        textDecoration = if (cp.isDone) TextDecoration.LineThrough else TextDecoration.None,
-                        color = if (cp.isDone) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = cp.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            textDecoration = if (cp.isDone) TextDecoration.LineThrough else TextDecoration.None,
+                            color = if (cp.isDone) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+                        )
+                        if (cp.isDone && cp.completedBy.isNotBlank()) {
+                            Text(
+                                text = "Cleared by ${cp.completedBy}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = aermColors.success,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1410,7 +1424,7 @@ private fun TaskDetailModalSheet(
     val deadlineStr = remember(task.deadlineEpochMs) {
         SimpleDateFormat("EEE, dd MMM yyyy • hh:mm a", Locale.getDefault()).format(Date(task.deadlineEpochMs))
     }
-    val checkpoints = remember(task.checkpointIds, task.checkpointTitles, task.checkpointDoneFlags) {
+    val checkpoints = remember(task.checkpointIds, task.checkpointTitles, task.checkpointDoneFlags, task.checkpointCompletedBy) {
         task.checkpoints()
     }
     val assigneesLabel = remember(task.assigneeNames, task.teamName) { formatAssigneesLabel(task) }
@@ -1431,7 +1445,14 @@ private fun TaskDetailModalSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(task.teamName, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                Text(
+                    text = task.displayTeamLabel(),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (task.isPriority) PriorityTaskBadge()
                     TaskPlacementBadge(task = task, queueInfo = queueInfo)
@@ -1532,11 +1553,21 @@ private fun TaskDetailModalSheet(
                         enabled = canToggleCheckpoints,
                         onCheckedChange = { onToggleCheckpoint(idx, it) }
                     )
-                    Text(
-                        text = cp.title,
-                        style = MaterialTheme.typography.bodyLarge,
-                        textDecoration = if (cp.isDone) TextDecoration.LineThrough else TextDecoration.None
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = cp.title,
+                            style = MaterialTheme.typography.bodyLarge,
+                            textDecoration = if (cp.isDone) TextDecoration.LineThrough else TextDecoration.None
+                        )
+                        if (cp.isDone && cp.completedBy.isNotBlank()) {
+                            Text(
+                                text = "Cleared by ${cp.completedBy}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = aermColors.success,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
                 }
             }
 

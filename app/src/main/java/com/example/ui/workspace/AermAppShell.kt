@@ -152,6 +152,8 @@ enum class WorkspaceTab(
 @Composable
 fun AermAppShell(
     viewModel: WorkspaceViewModel,
+    pendingDeepLink: Pair<String, String>? = null,
+    onConsumeDeepLink: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
@@ -207,6 +209,22 @@ fun AermAppShell(
 
     val snackbarHostState = remember { SnackbarHostState() }
     var currentTab by rememberSaveable { mutableStateOf(WorkspaceTab.HOME) }
+
+    LaunchedEffect(pendingDeepLink) {
+        val deepLink = pendingDeepLink ?: return@LaunchedEffect
+        val (notifType, refId) = deepLink
+        viewModel.openNotificationTarget(
+            WorkspaceNotification(
+                id = "",
+                type = notifType,
+                referenceId = refId,
+                isRead = true
+            )
+        ) { targetTab ->
+            currentTab = targetTab
+        }
+        onConsumeDeepLink()
+    }
 
     val isOwner by viewModel.isGlobalOwner.collectAsStateWithLifecycle()
     val canControlMaintenance by viewModel.canControlMaintenanceMode.collectAsStateWithLifecycle()
@@ -355,7 +373,7 @@ fun AermAppShell(
                                     val teamSubtitle = myMembership?.primaryTeamDisplay().orEmpty()
                                         .ifBlank { if (isOwner) "Organization Owner" else "AERM Workspace" }
                                     Text(
-                                        text = "AERM v${BuildConfig.VERSION_NAME} • $teamSubtitle",
+                                        text = "AERM • $teamSubtitle",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,

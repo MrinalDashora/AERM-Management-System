@@ -916,6 +916,12 @@ fun AdminConsoleScreen(
                                                     AermStatusPill(statusLabel, pillBg, pillFg)
                                                 }
                                                 val reviewer = req.reviewedByName.ifBlank { "Admin" }
+                                                val requester = req.requestedByName.ifBlank { "Department Head" }
+                                                Text(
+                                                    text = "Requested by $requester",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
                                                 Text(
                                                     text = if (decisionTime != null) {
                                                         "$statusLabel by $reviewer • $decisionTime"
@@ -1181,6 +1187,22 @@ fun AdminConsoleScreen(
                                             ) {
                                                 AermIdBadge(slot.memberIdDisplay)
                                                 AermStatusPill("Waiting to Join", aermColors.warningContainer, aermColors.warning)
+                                            }
+                                            val slotAttribution = when {
+                                                slot.requestedByName.isNotBlank() && slot.approvedByName.isNotBlank() ->
+                                                    "Requested by ${slot.requestedByName} • Approved by ${slot.approvedByName}"
+                                                slot.approvedByName.isNotBlank() ->
+                                                    "Approved by ${slot.approvedByName}"
+                                                slot.createdByName.isNotBlank() ->
+                                                    "Added by ${slot.createdByName}"
+                                                else -> null
+                                            }
+                                            if (slotAttribution != null) {
+                                                Text(
+                                                    text = slotAttribution,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
                                             }
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
@@ -2363,7 +2385,7 @@ fun AdminConsoleScreen(
                                         text = if (viewModel.isSmtpConfigured) {
                                             "Auto-SMTP Active (${viewModel.configuredSmtpEmail}). Publishing automatically emails all $memberEmailCount members."
                                         } else {
-                                            "Auto-SMTP not configured in this APK. Add SMTP_EMAIL & SMTP_APP_PASSWORD in GitHub Secrets and rebuild for automatic background mail — or use the 1-tap Gmail button below right now."
+                                            "Server email relay is not configured yet. Add SMTP_EMAIL & SMTP_APP_PASSWORD in Vercel Server Environment Variables (never inside the APK) — or use the 1-tap Gmail button below right now."
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurface
@@ -3193,6 +3215,14 @@ private fun InviteSlotDetailsSheet(
                     Text("Role: ${role.label}", style = MaterialTheme.typography.bodyMedium)
                     Text("Designation: ${slot.designation.ifBlank { "Member" }}", style = MaterialTheme.typography.bodyMedium)
                     Text("Tech Specialist Tag: ${if (slot.isTechMember) "Yes" else "No"}", style = MaterialTheme.typography.bodyMedium)
+                    if (slot.requestedByName.isNotBlank()) {
+                        Text("Requested By: ${slot.requestedByName}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    }
+                    if (slot.approvedByName.isNotBlank()) {
+                        Text("Approved By: ${slot.approvedByName}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    } else if (slot.createdByName.isNotBlank()) {
+                        Text("Added By: ${slot.createdByName}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    }
                     Text("Invited On: $createdStr", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }

@@ -780,10 +780,17 @@ class AuthGateViewModel(
                 )
             }
 
-            // Draft & log welcome email asynchronously in the background
-            viewModelScope.launch {
+            // Dispatch welcome email in a detached background scope so navigating out of AuthGate never cancels delivery
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO).launch {
                 runCatching {
-                    val aiWelcome = withTimeoutOrNull(12_000L) {
+                    val onboardingLine = when {
+                        membership.requestedByName.isNotBlank() && membership.approvedByName.isNotBlank() ->
+                            "- Requested by: ${membership.requestedByName}\n- Approved by: ${membership.approvedByName}"
+                        membership.addedByName.isNotBlank() ->
+                            "- Added by: ${membership.addedByName}"
+                        else -> ""
+                    }
+                    val aiWelcome = withTimeoutOrNull(3_500L) {
                         geminiDrafter.draftWelcomeEmail(
                             workspaceName = WorkspaceId.AERM_MAIN.displayName,
                             memberName = membership.displayName,
@@ -795,8 +802,8 @@ class AuthGateViewModel(
                         )
                     }
                     val subject = aiWelcome?.getOrNull()?.subject
-                        ?: "Welcome to AERM — Account Activated"
-                    val body = aiWelcome?.getOrNull()?.body
+                        ?: "Welcome to AERM — Account Activated (${membership.memberIdDisplay})"
+                    val baseBody = aiWelcome?.getOrNull()?.body
                         ?: """
                         Dear ${membership.displayName},
 
@@ -804,11 +811,13 @@ class AuthGateViewModel(
                         Your profile is now active:
                         - Email: ${membership.email}
                         - AERM ID: ${membership.memberIdDisplay}
+                        - Team: ${membership.teamName}
                         - Designation: ${membership.designation}
                         - App Link: $appShareUrl
 
                         You can sign in anytime using your Email & Password, or via Login with ID.
                         """.trimIndent()
+                    val body = if (onboardingLine.isNotBlank()) "$baseBody\n\nOnboarding Details:\n$onboardingLine" else baseBody
 
                     val delivery = smtpMailer.sendEmail(listOf(membership.email), subject, body)
                     val statusStr = when (delivery) {
@@ -822,7 +831,9 @@ class AuthGateViewModel(
                         subject = subject,
                         body = body,
                         category = "welcome",
-                        deliveryStatus = statusStr
+                        deliveryStatus = statusStr,
+                        errorDetail = (delivery as? SmtpDeliveryResult.Failed)?.error
+                            ?: (delivery as? SmtpDeliveryResult.Unconfigured)?.reason
                     )
                 }
             }

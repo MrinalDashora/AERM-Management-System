@@ -789,7 +789,9 @@ class WorkspaceViewModel(
                                     channelId = channelId,
                                     notificationKey = "ws_notif_${notif.id}",
                                     title = notif.title,
-                                    body = notif.body
+                                    body = notif.body,
+                                    notifType = notif.type,
+                                    referenceId = notif.referenceId
                                 )
                             }
                             val newIds = unseen.map { it.id }
@@ -1213,8 +1215,11 @@ class WorkspaceViewModel(
             return
         }
         val ws = _activeWorkspaceId.value
+        val actorName = (membership?.displayName ?: _userAccount.value?.displayName ?: "Member")
+            .trim()
+            .ifBlank { "Member" }
         viewModelScope.launch {
-            val res = repository.toggleTaskCheckpoint(ws.id, task.id, index, isDone)
+            val res = repository.toggleTaskCheckpoint(ws.id, task.id, index, isDone, actorName)
             if (res.isFailure) {
                 postBanner(res.exceptionOrNull()?.localizedMessage ?: "Could not update checkpoint.", isError = true)
             }
@@ -1777,6 +1782,42 @@ class WorkspaceViewModel(
                     if (approve) "Approved & scheduled '${request.subject}' for ${request.teamName}."
                     else "Declined meeting request '${request.subject}'."
                 )
+                val formattedTime = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault())
+                    .format(Date(request.scheduledAtEpochMs))
+                if (approve) {
+                    val targetEmails = allMembers
+                        .filter { it.canReceiveNotificationsAndEmails() && (it.belongsToTeam(request.teamId) || it.uid == request.requestedByUid || it.isAdminOrOwner()) }
+                        .map { it.email }
+                        .filter { it.contains("@") }
+                        .distinct()
+                    dispatchBackgroundEmail(
+                        workspaceId = WorkspaceId.AERM_MAIN.id,
+                        recipients = targetEmails,
+                        subject = "Meeting Approved: ${request.subject} ($formattedTime)",
+                        body = """
+                            A meeting has been approved and scheduled in AERM:
+                            - Subject: ${request.subject}
+                            - Department: ${request.teamName}
+                            - Requested by: ${request.requestedByName.ifBlank { "Leader" }}
+                            - Approved by: $reviewerName
+                            - Date & Time: $formattedTime
+                            - Platform: ${MeetingPlatform.fromKey(request.platform).label}
+                            - Join Link: ${request.meetingLink}
+                        """.trimIndent(),
+                        category = "meeting"
+                    )
+                } else {
+                    val requesterEmail = allMembers.firstOrNull { it.uid == request.requestedByUid }?.email.orEmpty()
+                    if (requesterEmail.contains("@")) {
+                        dispatchBackgroundEmail(
+                            workspaceId = WorkspaceId.AERM_MAIN.id,
+                            recipients = listOf(requesterEmail),
+                            subject = "Meeting Request Declined: ${request.subject}",
+                            body = "Hello ${request.requestedByName.ifBlank { "Member" }},\n\nYour meeting request '${request.subject}' (${request.teamName}) was declined by $reviewerName.",
+                            category = "meeting"
+                        )
+                    }
+                }
             } else {
                 postBanner(res.exceptionOrNull()?.localizedMessage ?: "Could not process meeting request.", isError = true)
             }
@@ -2004,7 +2045,27 @@ class WorkspaceViewModel(
             if (res.isSuccess) {
                 onSuccess()
                 val roleLabel = if (targetMember.roleEnum().isOrgWide()) targetMember.roleEnum().label else teamRole.label
+                val teamNameLabel = workspaceMeta.value?.teams()?.firstOrNull { it.id == teamId }?.name ?: teamId
+                val actorName = (myMembership.value?.displayName ?: _userAccount.value?.displayName ?: "Admin").ifBlank { "Admin" }
                 postBanner("Added ${targetMember.displayName} (${targetMember.memberIdDisplay}) to team as $roleLabel.")
+                if (targetMember.canReceiveNotificationsAndEmails() && targetMember.email.contains("@")) {
+                    dispatchBackgroundEmail(
+                        workspaceId = WorkspaceId.AERM_MAIN.id,
+                        recipients = listOf(targetMember.email),
+                        subject = "AERM Team Allotment: Added to $teamNameLabel",
+                        body = """
+                            Hello ${targetMember.displayName},
+
+                            $actorName allotted you to a new department in AERM:
+                            - Department / Team: $teamNameLabel
+                            - Role: $roleLabel
+                            - AERM ID: ${targetMember.memberIdDisplay}
+
+                            Open AERM to view your updated team tasks, meetings, and notices.
+                        """.trimIndent(),
+                        category = "team_update"
+                    )
+                }
             } else {
                 postBanner(res.exceptionOrNull()?.localizedMessage ?: "Failed to add member to team.", isError = true)
             }
@@ -2068,6 +2129,40 @@ class WorkspaceViewModel(
         }
     }
 
+    private fun dispatchBackgroundEmail(
+        workspaceId: String,
+        recipients: List<String>,
+        subject: String,
+        body: String,
+        category: String
+    ) {
+        val cleanEmails = recipients
+            .map { it.trim().lowercase() }
+            .filter { it.contains("@") }
+            .distinct()
+        if (cleanEmails.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                val delivery = smtpMailer.sendEmail(cleanEmails, subject, body)
+                val statusStr = when (delivery) {
+                    is SmtpDeliveryResult.Sent -> "sent"
+                    is SmtpDeliveryResult.Unconfigured -> "preview_only"
+                    is SmtpDeliveryResult.Failed -> "failed"
+                }
+                repository.recordEmailOutbox(
+                    workspaceId = workspaceId,
+                    recipientEmails = cleanEmails,
+                    subject = subject,
+                    body = body,
+                    category = category,
+                    deliveryStatus = statusStr,
+                    errorDetail = (delivery as? SmtpDeliveryResult.Failed)?.error
+                        ?: (delivery as? SmtpDeliveryResult.Unconfigured)?.reason
+                )
+            }
+        }
+    }
+
     private suspend fun dispatchSlotInviteEmail(
         workspace: WorkspaceId,
         recipientEmail: String,
@@ -2076,7 +2171,14 @@ class WorkspaceViewModel(
         appShareUrl: String,
         isResend: Boolean
     ) {
-        val aiInvite = withTimeoutOrNull(12_000L) {
+        val attributionBlock = when {
+            slot.requestedByName.isNotBlank() && slot.approvedByName.isNotBlank() ->
+                "- Requested by: ${slot.requestedByName}\n- Approved by: ${slot.approvedByName}"
+            slot.createdByName.isNotBlank() ->
+                "- Added by: ${slot.createdByName}"
+            else -> ""
+        }
+        val aiInvite = withTimeoutOrNull(4_000L) {
             geminiDrafter.draftSlotInviteEmail(
                 workspaceName = workspace.displayName,
                 recipientEmail = recipientEmail,
@@ -2089,11 +2191,11 @@ class WorkspaceViewModel(
         }
         val subject = aiInvite?.getOrNull()?.subject
             ?: "AERM Invitation: Your ID (${slot.memberIdDisplay}) & Designation"
-        val body = aiInvite?.getOrNull()?.body
+        val baseBody = aiInvite?.getOrNull()?.body
             ?: """
             Welcome to AERM,
 
-            Your profile has been pre-assigned by an Admin:
+            Your profile has been pre-assigned in AERM:
             - Email: $recipientEmail
             - AERM ID: ${slot.memberIdDisplay}
             - Designation: ${slot.designation}
@@ -2105,6 +2207,7 @@ class WorkspaceViewModel(
 
             Open the app, sign in with Google ($recipientEmail), enter your Email & AERM ID (${slot.memberIdDisplay}), complete your details, and set your password.
             """.trimIndent()
+        val body = if (attributionBlock.isNotBlank()) "$baseBody\n\nApproval & Invite Details:\n$attributionBlock" else baseBody
 
         val delivery = smtpMailer.sendEmail(listOf(recipientEmail), subject, body)
         val statusStr = when (delivery) {
@@ -2120,6 +2223,7 @@ class WorkspaceViewModel(
             category = "invite",
             deliveryStatus = statusStr,
             errorDetail = (delivery as? SmtpDeliveryResult.Failed)?.error
+                ?: (delivery as? SmtpDeliveryResult.Unconfigured)?.reason
                 ?: aiInvite?.exceptionOrNull()?.localizedMessage
         )
         val actionWord = if (isResend) "Resent" else "Invited '${slot.memberIdDisplay}' (${slot.designation}) &"
@@ -2128,7 +2232,7 @@ class WorkspaceViewModel(
                 if (isResend) "Re-sent invite email to $recipientEmail."
                 else "Invited '${slot.memberIdDisplay}' (${slot.designation}) and sent email to $recipientEmail."
             is SmtpDeliveryResult.Unconfigured ->
-                "$actionWord saved invite in Outbox for $recipientEmail (use Share Details or configure SMTP Secrets for live email)."
+                "$actionWord saved invite in Outbox for $recipientEmail (configure SMTP_EMAIL & SMTP_APP_PASSWORD on Vercel backend for live email)."
             is SmtpDeliveryResult.Failed ->
                 "Invite for '${slot.memberIdDisplay}' saved to Outbox, but email failed (${delivery.error})."
         }
@@ -2185,6 +2289,17 @@ class WorkspaceViewModel(
                     AccountStatus.SUSPENDED -> "$targetName is now Suspended (no access, no alerts, no emails)."
                 }
                 postBanner(detail)
+                val actorName = (myMembership.value?.displayName ?: _userAccount.value?.displayName ?: "Admin").ifBlank { "Admin" }
+                if (newStatus != AccountStatus.SUSPENDED && targetMember != null && targetMember.email.contains("@")) {
+                    val statusVerb = if (newStatus == AccountStatus.ACTIVE) "Activated" else "Marked Inactive"
+                    dispatchBackgroundEmail(
+                        workspaceId = ws.id,
+                        recipients = listOf(targetMember.email),
+                        subject = "AERM Account Status Updated: $statusVerb",
+                        body = "Hello $targetName,\n\nYour AERM account status has been updated to ${newStatus.label} by $actorName.\n$detail",
+                        category = "account_status"
+                    )
+                }
             } else {
                 postBanner(res.exceptionOrNull()?.localizedMessage ?: "Failed to update account status.", isError = true)
             }
@@ -2327,6 +2442,27 @@ class WorkspaceViewModel(
             if (res.isSuccess) {
                 onSuccess()
                 postBanner("Submitted member request for $teamName to Admin for approval.")
+                val adminEmails = adminMembers
+                    .filter { it.canReceiveNotificationsAndEmails() && it.email.contains("@") }
+                    .map { it.email }
+                    .distinct()
+                dispatchBackgroundEmail(
+                    workspaceId = ws.id,
+                    recipients = adminEmails,
+                    subject = "New Member Request ($teamName): $rawMemberId",
+                    body = """
+                        A new member join request has been submitted in AERM:
+                        - Requested by: $actorName
+                        - Candidate Email: $assignedEmail
+                        - AERM ID: $rawMemberId
+                        - Department: $teamName
+                        - Role: ${requestedRole.label}
+                        - Designation: ${designation.ifBlank { requestedRole.label }}
+
+                        Open AERM Admin Console to approve or decline this request.
+                    """.trimIndent(),
+                    category = "member_request"
+                )
             } else {
                 postBanner(res.exceptionOrNull()?.localizedMessage ?: "Could not submit member request.", isError = true)
             }
@@ -2344,6 +2480,7 @@ class WorkspaceViewModel(
         }
         val reviewerName = (myMembership.value?.displayName ?: _userAccount.value?.displayName ?: "Admin")
             .ifBlank { "Admin" }
+        val allMembersSnapshot = memberships.value
         viewModelScope.launch {
             val res = repository.resolveMemberJoinRequest(ws.id, request, approve, reviewerName = reviewerName)
             if (res.isFailure) {
@@ -2352,7 +2489,7 @@ class WorkspaceViewModel(
             }
             val slot = res.getOrNull()
             postBanner(
-                if (approve) "Approved invite for ${request.memberIdDisplay}."
+                if (approve) "Approved invite for ${request.memberIdDisplay} (Requested by ${request.requestedByName.ifBlank { "Team Head" }})."
                 else "Declined member request for ${request.memberIdDisplay}."
             )
             if (approve && slot != null && !slot.assignedEmail.isNullOrBlank()) {
@@ -2368,6 +2505,23 @@ class WorkspaceViewModel(
                         )
                     }
                 }
+            }
+            val requesterEmail = allMembersSnapshot.firstOrNull { it.uid == request.requestedByUid }?.email.orEmpty()
+            if (requesterEmail.contains("@")) {
+                val reqStatus = if (approve) "Approved" else "Declined"
+                dispatchBackgroundEmail(
+                    workspaceId = ws.id,
+                    recipients = listOf(requesterEmail),
+                    subject = "Member Request $reqStatus: ${request.memberIdDisplay}",
+                    body = """
+                        Hello ${request.requestedByName.ifBlank { "Department Head" }},
+
+                        Your member request for ${request.assignedEmail} (ID: ${request.memberIdDisplay}, ${request.teamName}) has been $reqStatus.
+                        - Requested by: ${request.requestedByName.ifBlank { "Department Head" }}
+                        - $reqStatus by: $reviewerName
+                    """.trimIndent(),
+                    category = "member_request"
+                )
             }
         }
     }
@@ -2490,6 +2644,17 @@ class WorkspaceViewModel(
                     if (approve) "Approved leave for ${request.displayName} (${request.dateRangeLabel()})."
                     else "Declined leave request for ${request.displayName}."
                 )
+                val applicantEmail = memberships.value.firstOrNull { it.uid == request.uid }?.email.orEmpty()
+                if (applicantEmail.contains("@")) {
+                    val statusWord = if (approve) "Approved" else "Declined"
+                    dispatchBackgroundEmail(
+                        workspaceId = ws.id,
+                        recipients = listOf(applicantEmail),
+                        subject = "Leave Request $statusWord (${request.dateRangeLabel()})",
+                        body = "Hello ${request.displayName},\n\nYour leave request for ${request.dateRangeLabel()} has been $statusWord by $reviewerName.",
+                        category = "leave"
+                    )
+                }
             } else {
                 postBanner(res.exceptionOrNull()?.localizedMessage ?: "Could not update leave request.", isError = true)
             }
@@ -2623,6 +2788,31 @@ class WorkspaceViewModel(
                 }
                 val label = if (isPriorityNotice) "priority notice" else "announcement"
                 postBanner("Published $label$suffix to $audienceLabel.")
+                val targetEmails = allMembers
+                    .filter { member ->
+                        member.canReceiveNotificationsAndEmails() && member.email.contains("@") && when (effectiveScope) {
+                            "all_teams" -> true
+                            "individual" -> targetMemberUids.contains(member.uid)
+                            else -> member.belongsToTeam(effectiveTeamId) || member.isAdminOrOwner()
+                        }
+                    }
+                    .map { it.email }
+                    .distinct()
+                val prefix = if (isPriorityNotice) "PRIORITY NOTICE" else "AERM Announcement"
+                dispatchBackgroundEmail(
+                    workspaceId = ws.id,
+                    recipients = targetEmails,
+                    subject = "$prefix: $title",
+                    body = """
+                        $title
+
+                        $body
+
+                        Posted by: $actorName (${role.label})
+                        Audience: $audienceLabel
+                    """.trimIndent(),
+                    category = if (isPriorityNotice) "notice" else "announcement"
+                )
             } else {
                 postBanner(res.exceptionOrNull()?.localizedMessage ?: "Failed to publish.", isError = true)
             }
@@ -2943,7 +3133,7 @@ class WorkspaceViewModel(
         return when {
             sentCount > 0 && failedCount == 0 -> "Update email sent to $sentCount members with download link."
             sentCount > 0 -> "Update email sent to $sentCount members ($failedCount failed)."
-            previewCount > 0 -> "Saved to Outbox for $previewCount members (configure SMTP_EMAIL & SMTP_APP_PASSWORD in Secrets to send live emails)."
+            previewCount > 0 -> "Saved to Outbox for $previewCount members (configure server SMTP_EMAIL & SMTP_APP_PASSWORD on Vercel backend to send live emails)."
             else -> "Email delivery failed: ${lastError ?: "SMTP error"}."
         }
     }
@@ -3219,6 +3409,7 @@ class WorkspaceViewModel(
         fullName: String,
         phoneNumber: String,
         aadhaarNumber: String,
+        dateOfBirth: String? = null,
         pendingAvatarUri: Uri?,
         clearAvatar: Boolean,
         designation: String? = null,
@@ -3227,6 +3418,7 @@ class WorkspaceViewModel(
         val cleanName = fullName.trim()
         val cleanPhone = phoneNumber.filter { it.isDigit() }
         val cleanAadhaar = aadhaarNumber.filter { it.isDigit() }
+        val cleanDob = dateOfBirth?.trim()?.take(20)
         val cleanDesignation = if (hasAdminAccess()) designation?.trim()?.take(100) else null
         if (cleanName.isBlank()) {
             postBanner("Full name cannot be blank.", isError = true)
@@ -3266,6 +3458,7 @@ class WorkspaceViewModel(
                     fullName = cleanName,
                     phoneNumber = cleanPhone,
                     aadhaarNumber = cleanAadhaar,
+                    dateOfBirth = cleanDob,
                     photoBase64 = photoPayload,
                     designation = cleanDesignation
                 )

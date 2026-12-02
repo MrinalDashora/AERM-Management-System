@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldAlert, PauseCircle, Ban, Wrench, LogOut, KeyRound, Sparkles, RefreshCw, AlertCircle } from 'lucide-react';
+import { PauseCircle, Ban, Wrench, LogOut, KeyRound, Sparkles, RefreshCw, AlertCircle } from 'lucide-react';
 import { signInWithGoogle, signOutClean } from '../lib/firebase';
 import { claimMemberSlot, findAssignedSlotsForUser } from '../lib/repository';
 import { useAerm } from '../context/AermContext';
 import type { MemberSlot } from '../types/aerm';
+import { ParanormalLoader } from './ParanormalLoader';
 
 export const FirebaseConfigMissingScreen: React.FC = () => (
   <div className="min-h-screen flex items-center justify-center p-6">
@@ -320,11 +321,8 @@ export const AccountGateScreen: React.FC<{ mode: 'inactive' | 'suspended' | 'mai
 };
 
 export const EmptyLoadingScreen: React.FC = () => (
-  <div className="min-h-screen flex flex-col items-center justify-center gap-3 p-6">
-    <img src="/logo.png" alt="AERM" className="w-12 h-12 rounded-2xl animate-pulse" />
-    <div className="flex items-center gap-2 text-sm text-[var(--ink-secondary)]">
-      <ShieldAlert className="w-4 h-4 text-[var(--primary)]" />
-      <span>Syncing AERM Workspace...</span>
-    </div>
+  <div className="min-h-screen flex flex-col items-center justify-center gap-4 p-6">
+    <img src="/logo.png" alt="AERM" className="w-12 h-12 rounded-2xl shadow-md" />
+    <ParanormalLoader />
   </div>
 );

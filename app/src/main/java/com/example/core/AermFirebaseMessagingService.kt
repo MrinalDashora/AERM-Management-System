@@ -65,8 +65,10 @@ class AermFirebaseMessagingService : FirebaseMessagingService() {
                 context = appCtx,
                 channelId = channelId,
                 notificationKey = "ws_notif_$notifId",
-                title = title.ifBlank { "AERM Alert" },
-                body = body
+                title = title.ifBlank { "AMS Alert" },
+                body = body,
+                notifType = type,
+                referenceId = referenceId
             )
             prefs.markNotificationsDelivered(listOf(notifId))
         }

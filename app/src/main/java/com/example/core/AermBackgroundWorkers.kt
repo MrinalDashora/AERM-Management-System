@@ -29,6 +29,8 @@ class ReminderNotificationWorker(
         val notifKey = inputData.getString(KEY_NOTIF_KEY) ?: "reminder_${System.currentTimeMillis()}"
         val title = inputData.getString(KEY_TITLE).orEmpty()
         val body = inputData.getString(KEY_BODY).orEmpty()
+        val notifType = inputData.getString(KEY_NOTIF_TYPE).orEmpty()
+        val referenceId = inputData.getString(KEY_REFERENCE_ID).orEmpty()
         if (title.isBlank() && body.isBlank()) return Result.success()
 
         // Verify account is not suspended before displaying reminder
@@ -55,7 +57,9 @@ class ReminderNotificationWorker(
             channelId = channelId,
             notificationKey = notifKey,
             title = title,
-            body = body
+            body = body,
+            notifType = notifType,
+            referenceId = referenceId
         )
         return Result.success()
     }
@@ -65,6 +69,8 @@ class ReminderNotificationWorker(
         const val KEY_NOTIF_KEY = "notif_key"
         const val KEY_TITLE = "title"
         const val KEY_BODY = "body"
+        const val KEY_NOTIF_TYPE = "notif_type"
+        const val KEY_REFERENCE_ID = "reference_id"
     }
 }
 
@@ -143,7 +149,9 @@ class BackgroundNotificationSyncWorker(
                             channelId = channelId,
                             notificationKey = "ws_notif_${notif.id}",
                             title = notif.title,
-                            body = notif.body
+                            body = notif.body,
+                            notifType = notif.type,
+                            referenceId = notif.referenceId
                         )
                     }
                     prefs.markNotificationsDelivered(unseen.map { it.id })

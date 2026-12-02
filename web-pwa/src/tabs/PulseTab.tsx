@@ -87,8 +87,11 @@ export const PulseTab: React.FC<PulseTabProps> = ({
   const [noticeTitle, setNoticeTitle] = useState('');
   const [noticeBody, setNoticeBody] = useState('');
   const [isPriorityNotice, setIsPriorityNotice] = useState(false);
-  const [scope, setScope] = useState<'all_teams' | 'specific_team' | 'individual'>('all_teams');
-  const [targetTeamId, setTargetTeamId] = useState(teams[0]?.id || myMembership?.teamId || '');
+  const [scope, setScope] = useState<'all_teams' | 'multi_team' | 'individual'>('all_teams');
+  const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>(() => {
+    const first = teams[0]?.id || myMembership?.teamId || '';
+    return first ? [first] : [];
+  });
   const [targetMemberUids, setTargetMemberUids] = useState<string[]>([]);
   const [memberPickerSearch, setMemberPickerSearch] = useState('');
   const [noticeFile, setNoticeFile] = useState<File | null>(null);
@@ -233,9 +236,19 @@ export const PulseTab: React.FC<PulseTabProps> = ({
     }
   };
 
+  const toggleNoticeTeam = (tid: string) => {
+    setSelectedTeamIds((prev) =>
+      prev.includes(tid) ? prev.filter((id) => id !== tid) : [...prev, tid]
+    );
+  };
+
   const handlePublishNotice = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!noticeTitle.trim() || !noticeBody.trim()) return;
+    if (scope === 'multi_team' && selectedTeamIds.length === 0) {
+      showToast('Select at least one team.', true);
+      return;
+    }
     if (scope === 'individual' && targetMemberUids.length === 0) {
       showToast('Select at least one member for an individual notice.', true);
       return;
@@ -245,29 +258,41 @@ export const PulseTab: React.FC<PulseTabProps> = ({
       return;
     }
 
-    const pickedTeam = teams.find((t) => t.id === (targetTeamId || teams[0]?.id));
+    const pickedTeamIds = scope === 'multi_team' ? selectedTeamIds : [];
+    const pickedTeamNames = pickedTeamIds.map(
+      (id) => teams.find((t) => t.id === id)?.name || id
+    );
     const pickedNames = memberships
       .filter((m) => targetMemberUids.includes(memberUidOf(m)))
       .map((m) => m.displayName);
 
+    const effectiveScope: 'all_teams' | 'specific_team' | 'multi_team' | 'individual' =
+      scope === 'multi_team'
+        ? pickedTeamIds.length > 1
+          ? 'multi_team'
+          : 'specific_team'
+        : scope;
+
     const targetLabel =
-      scope === 'all_teams'
+      effectiveScope === 'all_teams'
         ? 'All Teams'
-        : scope === 'individual'
+        : effectiveScope === 'individual'
         ? pickedNames.slice(0, 3).join(', ') +
           (pickedNames.length > 3 ? ` +${pickedNames.length - 3}` : '')
-        : pickedTeam?.name || 'Team';
+        : pickedTeamNames.join(', ').slice(0, 160) || 'Team';
 
     setPostingNotice(true);
     try {
       await createAnnouncementOrNotice({
         title: noticeTitle,
         body: noticeBody,
-        scope,
-        targetTeamId: pickedTeam?.id || myMembership?.teamId || 'all',
+        scope: effectiveScope,
+        targetTeamId: pickedTeamIds[0] || myMembership?.teamId || 'all',
         targetTeamName: targetLabel,
-        targetMemberUids: scope === 'individual' ? targetMemberUids : [],
-        targetMemberNames: scope === 'individual' ? pickedNames : [],
+        targetTeamIds: pickedTeamIds,
+        targetTeamNames: pickedTeamNames,
+        targetMemberUids: effectiveScope === 'individual' ? targetMemberUids : [],
+        targetMemberNames: effectiveScope === 'individual' ? pickedNames : [],
         isPriorityNotice,
         authorName: myMembership?.displayName || user?.displayName || 'Admin',
         authorRole: myMembership?.role || 'admin',
@@ -1136,14 +1161,19 @@ export const PulseTab: React.FC<PulseTabProps> = ({
                 {(
                   [
                     { id: 'all_teams', label: 'All Teams' },
-                    { id: 'specific_team', label: 'Specific Team' },
+                    { id: 'multi_team', label: 'Select Teams' },
                     { id: 'individual', label: 'Individual' },
                   ] as const
                 ).map((opt) => (
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => setScope(opt.id)}
+                    onClick={() => {
+                      setScope(opt.id);
+                      if (opt.id === 'multi_team' && selectedTeamIds.length === 0 && teams[0]) {
+                        setSelectedTeamIds([teams[0].id]);
+                      }
+                    }}
                     className={`py-2 px-2 rounded-xl text-xs font-semibold border transition ${
                       scope === opt.id
                         ? 'bg-[var(--primary)] text-white border-[var(--primary)]'
@@ -1156,20 +1186,46 @@ export const PulseTab: React.FC<PulseTabProps> = ({
               </div>
             </div>
 
-            {scope === 'specific_team' && (
-              <div>
-                <label className="block text-xs font-semibold mb-1">Select Team</label>
-                <select
-                  className="aerm-input"
-                  value={targetTeamId || teams[0]?.id || ''}
-                  onChange={(e) => setTargetTeamId(e.target.value)}
-                >
-                  {teams.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
+            {scope === 'multi_team' && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-semibold">
+                    Select Team(s) ({selectedTeamIds.length} selected)
+                  </label>
+                  {teams.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedTeamIds(
+                          selectedTeamIds.length === teams.length ? [] : teams.map((t) => t.id)
+                        )
+                      }
+                      className="text-[11px] font-semibold text-[var(--primary)] hover:underline"
+                    >
+                      {selectedTeamIds.length === teams.length ? 'Clear all' : 'Select all'}
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-2">
+                  {teams.map((t) => {
+                    const active = selectedTeamIds.includes(t.id);
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => toggleNoticeTeam(t.id)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                          active
+                            ? 'bg-[var(--primary)] text-white border-[var(--primary)]'
+                            : 'bg-[var(--bg-surface)] text-[var(--ink)] border-[var(--border)] hover:border-[var(--primary)]'
+                        }`}
+                      >
+                        {active && <Check className="w-3 h-3" />}
+                        <span>{t.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
 

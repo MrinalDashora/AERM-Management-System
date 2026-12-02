@@ -1,0 +1,43 @@
+name: AERM CI Quality & Security Gates
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  security-and-pwa-checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Security Check — No Client-Side SMTP Secrets
+        run: |
+          if grep -rnE "BuildConfig\.SMTP_|VITE_SMTP_" app/src/main/java/ web-pwa/src/ || grep -rnE "^SMTP_" .env.example; then
+            echo "FAIL: Server-only SMTP secrets detected in client source or .env.example."
+            exit 1
+          fi
+          if grep -qE "user-scalable=no|maximum-scale=1" web-pwa/index.html; then
+            echo "FAIL: PWA viewport disables accessibility zoom."
+            exit 1
+          fi
+          echo "Security & accessibility static checks passed."
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: web-pwa/package-lock.json
+
+      - name: Install Web PWA dependencies
+        working-directory: web-pwa
+        run: npm ci --no-audit --no-fund
+
+      - name: Web PWA TypeScript Check & Production Build
+        working-directory: web-pwa
+        run: |
+          npm run typecheck
+          npm run build

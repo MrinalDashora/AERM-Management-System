@@ -33,8 +33,10 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.EventBusy
 import androidx.compose.material.icons.outlined.PendingActions
+import android.text.format.DateUtils
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Phone
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -131,6 +133,21 @@ fun MemberDetailSheet(
         } ?: "—"
     }
 
+    val lastSeenText = remember(member.lastSeenAt) {
+        val ms = member.lastSeenAt?.toDate()?.time
+        if (ms != null) {
+            val rel = DateUtils.getRelativeTimeSpanString(
+                ms,
+                System.currentTimeMillis(),
+                DateUtils.MINUTE_IN_MILLIS
+            )
+            val exact = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(ms))
+            "$rel ($exact)"
+        } else {
+            "Not active yet"
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -189,6 +206,24 @@ fun MemberDetailSheet(
                     ) {
                         AermIdBadge(memberId = member.memberIdDisplay)
                         RoleBadge(role = effectiveRole, isTech = member.isTechMember)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Schedule,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Last seen: $lastSeenText",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -308,6 +343,28 @@ fun MemberDetailSheet(
                             value = dob
                         )
                     }
+                    val onboardingSummary = when {
+                        member.requestedByName.isNotBlank() && member.approvedByName.isNotBlank() ->
+                            "Requested by ${member.requestedByName} • Approved by ${member.approvedByName}"
+                        member.approvedByName.isNotBlank() ->
+                            "Approved by ${member.approvedByName}"
+                        member.addedByName.isNotBlank() ->
+                            "Added by ${member.addedByName}"
+                        else -> null
+                    }
+                    if (onboardingSummary != null) {
+                        DetailInfoRow(
+                            icon = Icons.Outlined.Badge,
+                            label = "Onboarding",
+                            value = onboardingSummary
+                        )
+                    }
+                    DetailInfoRow(
+                        icon = Icons.Outlined.Schedule,
+                        label = "Last Seen",
+                        value = lastSeenText,
+                        valueTag = "member_detail_last_seen"
+                    )
                     DetailInfoRow(
                         icon = Icons.Outlined.CalendarMonth,
                         label = "Joined AERM",

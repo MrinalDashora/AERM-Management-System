@@ -6,6 +6,7 @@ import {
   ListChecks,
   Megaphone,
   Moon,
+  RefreshCw,
   Shield,
   Sun,
   UserCircle2,
@@ -22,6 +23,7 @@ import {
   SyncErrorScreen,
 } from './components/AuthScreens';
 import { MemberAvatar } from './components/MemberAvatar';
+import { ParanormalLoader } from './components/ParanormalLoader';
 import { IosInstallBanner, PriorityNoticeModal } from './components/PriorityNoticeModal';
 import { HomeTab, type NavTabId } from './tabs/HomeTab';
 import { TasksTab } from './tabs/TasksTab';
@@ -45,6 +47,8 @@ export const App: React.FC = () => {
     systemConfig,
     myMembership,
     membershipLoaded,
+    isRefreshing,
+    retrySync,
     syncError,
     isOwner,
     isAdminOrOwner,
@@ -258,7 +262,7 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen flex bg-[var(--bg-canvas)] text-[var(--ink)]">
+    <div className="min-h-screen w-full max-w-full overflow-x-hidden flex bg-[var(--bg-canvas)] text-[var(--ink)]">
       {/* Desktop / iPad Left Navigation Rail */}
       <aside className="hidden md:flex md:flex-col md:w-64 md:fixed md:inset-y-0 border-r border-[var(--border)] bg-[var(--bg-surface)] p-4 z-30">
         <div className="flex items-center gap-3 px-2 py-2 mb-4">
@@ -313,11 +317,11 @@ export const App: React.FC = () => {
       </aside>
 
       {/* Main Content Area */}
-      <div className="flex-1 md:pl-64 flex flex-col min-h-screen">
+      <div className="flex-1 min-w-0 max-w-full md:pl-64 flex flex-col min-h-screen overflow-x-hidden">
         {/* Sticky Translucent Top Header */}
         <header className="sticky top-0 z-20 safe-top bg-[var(--bg-surface)]/85 backdrop-blur-md border-b border-[var(--border)]">
-          <div className="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
+          <div className="max-w-5xl mx-auto px-3 sm:px-4 h-16 flex items-center justify-between gap-2 sm:gap-3">
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
               <img src="/logo.png" alt="AERM" className="w-9 h-9 rounded-xl md:hidden shrink-0" />
               <div className="min-w-0">
                 <h1 className="text-base sm:text-lg font-bold leading-tight truncate">
@@ -330,19 +334,31 @@ export const App: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <button
+                type="button"
+                onClick={retrySync}
+                aria-label="Sync workspace"
+                title="Sync workspace"
+                className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[var(--bg-subtle)] flex items-center justify-center text-[var(--ink)] hover:text-[var(--primary)] transition"
+              >
+                <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin text-[var(--primary)]' : ''}`} />
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setDarkMode((d) => !d)}
                 aria-label="Toggle theme"
-                className="md:hidden w-10 h-10 rounded-full bg-[var(--bg-subtle)] flex items-center justify-center text-[var(--ink)]"
+                className="md:hidden w-9 h-9 rounded-full bg-[var(--bg-subtle)] flex items-center justify-center text-[var(--ink)]"
               >
                 {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
 
               <button
+                type="button"
                 onClick={() => setActiveTab('alerts')}
                 aria-label="Notifications"
-                className={`relative w-10 h-10 rounded-full flex items-center justify-center transition ${
+                className={`relative w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition ${
                   activeTab === 'alerts'
                     ? 'bg-[var(--primary)] text-white'
                     : 'bg-[var(--bg-subtle)] text-[var(--ink)] hover:border-[var(--primary)]'
@@ -357,6 +373,7 @@ export const App: React.FC = () => {
               </button>
 
               <button
+                type="button"
                 onClick={() => setActiveTab('profile')}
                 aria-label="Profile"
                 className={`rounded-full p-0.5 transition ring-2 ${
@@ -377,7 +394,12 @@ export const App: React.FC = () => {
         </header>
 
         {/* Page Body */}
-        <main className="flex-1 w-full max-w-5xl mx-auto px-4 pt-4 pb-24 md:pb-10">
+        <main className="flex-1 w-full min-w-0 max-w-5xl mx-auto px-3.5 sm:px-4 pt-4 pb-24 md:pb-10 overflow-x-hidden">
+          {isRefreshing && (
+            <div className="mb-3">
+              <ParanormalLoader compact message="Syncing live telemetry..." />
+            </div>
+          )}
           <IosInstallBanner />
           {activeTab === 'home' && (
             <HomeTab

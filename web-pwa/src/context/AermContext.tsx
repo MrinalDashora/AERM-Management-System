@@ -49,6 +49,7 @@ interface AermContextValue {
   memberships: WorkspaceMembership[];
   myMembership: WorkspaceMembership | null;
   membershipLoaded: boolean;
+  isRefreshing: boolean;
   syncError: string | null;
   retrySync: () => void;
   applyClaimedMembership: (membership: WorkspaceMembership) => void;
@@ -86,6 +87,7 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [memberships, setMemberships] = useState<WorkspaceMembership[]>([]);
   const [myMembership, setMyMembership] = useState<WorkspaceMembership | null>(null);
   const [membershipLoaded, setMembershipLoaded] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncEpoch, setSyncEpoch] = useState(0);
 
@@ -142,8 +144,9 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const retrySync = useCallback(() => {
     setSyncError(null);
-    setMembershipLoaded(false);
+    setIsRefreshing(true);
     setSyncEpoch((n) => n + 1);
+    setTimeout(() => setIsRefreshing(false), 1800);
   }, []);
 
   const applyClaimedMembership = useCallback((membership: WorkspaceMembership) => {
@@ -399,24 +402,24 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
       )
     );
 
-    // Tasks
+    // Tasks (includes allowedViewerUids listener so multi-team tasks appear for every selected team)
     if (isAdminOrOwner) {
       unsubs.push(
         onSnapshot(
           query(collection(firestore, 'workspaces', WORKSPACE_ID, 'tasks'), limit(150)),
           (snap) => {
             const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceTask));
-            list.sort((a, b) => (a.deadlineEpochMs || 0) - (b.deadlineEpochMs || 0));
+            list.sort((a, b) => (a.deadlineEpochMs || Number.MAX_SAFE_INTEGER) - (b.deadlineEpochMs || Number.MAX_SAFE_INTEGER));
             setTasks(list);
           },
           (err) => console.error('[AERM] tasks listener error:', err)
         )
       );
-    } else if (myTeams.length > 0) {
-      const byTeam = new Map<string, WorkspaceTask[]>();
+    } else {
+      const byBucket = new Map<string, WorkspaceTask[]>();
       const flushTasks = () => {
-        const merged = Array.from(new Map(Array.from(byTeam.values()).flat().map((t) => [t.id, t])).values());
-        merged.sort((a, b) => (a.deadlineEpochMs || 0) - (b.deadlineEpochMs || 0));
+        const merged = Array.from(new Map(Array.from(byBucket.values()).flat().map((t) => [t.id, t])).values());
+        merged.sort((a, b) => (a.deadlineEpochMs || Number.MAX_SAFE_INTEGER) - (b.deadlineEpochMs || Number.MAX_SAFE_INTEGER));
         setTasks(merged);
       };
       myTeams.forEach((tid) => {
@@ -424,15 +427,27 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
           onSnapshot(
             query(collection(firestore, 'workspaces', WORKSPACE_ID, 'tasks'), where('teamId', '==', tid), limit(100)),
             (snap) => {
-              byTeam.set(tid, snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceTask)));
+              byBucket.set(`team_${tid}`, snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceTask)));
               flushTasks();
             },
             (err) => console.error('[AERM] team tasks listener error:', tid, err)
           )
         );
       });
-    } else {
-      setTasks([]);
+      unsubs.push(
+        onSnapshot(
+          query(
+            collection(firestore, 'workspaces', WORKSPACE_ID, 'tasks'),
+            where('allowedViewerUids', 'array-contains', uid),
+            limit(100)
+          ),
+          (snap) => {
+            byBucket.set('viewer', snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkspaceTask)));
+            flushTasks();
+          },
+          (err) => console.error('[AERM] viewer tasks listener error:', err)
+        )
+      );
     }
 
     // Meetings
@@ -726,6 +741,7 @@ export const AermProvider: React.FC<{ children: React.ReactNode }> = ({ children
     memberships,
     myMembership,
     membershipLoaded,
+    isRefreshing,
     syncError,
     retrySync,
     applyClaimedMembership,

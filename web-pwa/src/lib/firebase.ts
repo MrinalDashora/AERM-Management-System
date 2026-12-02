@@ -239,6 +239,29 @@ export async function registerWebPushToken(
     return { enabled: false, reason: 'Web Push is not supported in this browser context.' };
   }
 
+  const appId = firebaseConfig.appId || '';
+  if (/:android:/i.test(appId) || /:ios:/i.test(appId)) {
+    return {
+      enabled: false,
+      reason:
+        'Push setup mismatch: VITE_FIREBASE_APP_ID in Vercel is set to an Android/iOS App ID instead of a Firebase Web App ID (1:498955654782:web:...). Create/copy a Web App ID from Firebase Console -> Project Settings -> Your Apps, update Vercel, and Redeploy.',
+    };
+  }
+  if (!/^1:\d+:web:[a-z0-9]+$/i.test(appId)) {
+    return {
+      enabled: false,
+      reason:
+        'Invalid VITE_FIREBASE_APP_ID format in Vercel. It must look like 1:498955654782:web:xxxxxxxx (no quotes or spaces). Update it in Vercel and Redeploy.',
+    };
+  }
+  const appIdSender = appId.split(':')[1] || '';
+  if (appIdSender && firebaseConfig.messagingSenderId && appIdSender !== firebaseConfig.messagingSenderId) {
+    return {
+      enabled: false,
+      reason: `Project mismatch: VITE_FIREBASE_MESSAGING_SENDER_ID (${firebaseConfig.messagingSenderId}) does not match VITE_FIREBASE_APP_ID sender (${appIdSender}). Copy all Web SDK keys from the same Firebase Web App and Redeploy.`,
+    };
+  }
+
   let permission: NotificationPermission = Notification.permission;
   if (permission !== 'granted') {
     if (options?.silent) {
@@ -305,9 +328,17 @@ export async function registerWebPushToken(
 
     return { enabled: true };
   } catch (err: unknown) {
+    const rawMsg = err instanceof Error ? err.message : 'Push notification registration failed.';
+    if (/installations\/request-failed|400 INVALID_ARGUMENT/i.test(rawMsg)) {
+      return {
+        enabled: false,
+        reason:
+          'Firebase rejected Web Push registration (400 INVALID_ARGUMENT). In Vercel Env Vars, verify VITE_FIREBASE_APP_ID is your Firebase Web App ID (1:498955654782:web:..., NOT Android), VITE_FIREBASE_API_KEY has no API restrictions blocking Installations/FCM, and Redeploy Vercel.',
+      };
+    }
     return {
       enabled: false,
-      reason: err instanceof Error ? err.message : 'Push notification registration failed.',
+      reason: rawMsg,
     };
   }
 }

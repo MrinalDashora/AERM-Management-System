@@ -28,6 +28,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.outlined.Badge
+import androidx.compose.material.icons.outlined.Cake
+import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Lock
@@ -39,6 +41,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,6 +53,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -74,8 +80,11 @@ import com.example.ui.workspace.WorkspaceViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileScreen(
     viewModel: WorkspaceViewModel,
@@ -104,6 +113,7 @@ fun ProfileScreen(
     val initialName = (myMembership?.displayName ?: userAccount?.displayName ?: "").trim()
     val initialPhone = privatePii?.phoneNumber.orEmpty()
     val initialAadhaar = privatePii?.aadhaarNumber.orEmpty()
+    val initialDob = privatePii?.dateOfBirth.orEmpty().trim()
     val savedPhotoBase64 = myMembership?.photoBase64?.takeIf { it.isNotBlank() }
         ?: userAccount?.photoBase64?.takeIf { it.isNotBlank() }
     val initialDesignation = (myMembership?.designation ?: privatePii?.designation ?: if (effectiveRole == MemberRole.OWNER) "Organization Owner" else "").trim()
@@ -112,6 +122,8 @@ fun ProfileScreen(
     var fullName by rememberSaveable(initialName) { mutableStateOf(initialName) }
     var phoneNumber by rememberSaveable(initialPhone) { mutableStateOf(initialPhone) }
     var aadhaarNumber by rememberSaveable(initialAadhaar) { mutableStateOf(initialAadhaar) }
+    var dateOfBirth by rememberSaveable(initialDob) { mutableStateOf(initialDob) }
+    var showDobPicker by remember { mutableStateOf(false) }
     var designationInput by rememberSaveable(initialDesignation) { mutableStateOf(initialDesignation) }
     var pendingAvatarUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     var pendingPreviewBase64 by remember { mutableStateOf<String?>(null) }
@@ -167,6 +179,7 @@ fun ProfileScreen(
     val hasChanges = fullName.trim() != initialName ||
         phoneNumber.filter(Char::isDigit) != initialPhone.filter(Char::isDigit) ||
         aadhaarNumber.filter(Char::isDigit) != initialAadhaar.filter(Char::isDigit) ||
+        dateOfBirth.trim() != initialDob ||
         (canEditOwnDesignation && designationInput.trim() != initialDesignation && designationInput.trim().isNotBlank()) ||
         pendingAvatarUri != null ||
         (clearAvatarFlag && savedPhotoBase64 != null)
@@ -284,6 +297,7 @@ fun ProfileScreen(
                             value = designationStr
                         )
                         ProfileInfoRow(label = "Team(s)", value = teamsStr)
+                        ProfileInfoRow(label = "Date of Birth", value = initialDob.ifBlank { "Not added" })
                     }
                 }
             }
@@ -359,6 +373,31 @@ fun ProfileScreen(
                         modifier = Modifier.fillMaxWidth().testTag("profile_aadhaar_input")
                     )
 
+                    OutlinedTextField(
+                        value = dateOfBirth,
+                        onValueChange = { input ->
+                            dateOfBirth = input.filter { it.isDigit() || it == '-' || it == '/' }.take(20)
+                        },
+                        label = { Text("Date of Birth (DD/MM/YYYY)") },
+                        placeholder = { Text("e.g., 24/05/2001") },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.Cake, contentDescription = null)
+                        },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showDobPicker = true },
+                                modifier = Modifier.testTag("profile_dob_picker_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CalendarMonth,
+                                    contentDescription = "Pick date of birth"
+                                )
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("profile_dob_input")
+                    )
+
                     if (canEditOwnDesignation) {
                         OutlinedTextField(
                             value = designationInput,
@@ -392,6 +431,7 @@ fun ProfileScreen(
                                 fullName = fullName,
                                 phoneNumber = phoneNumber,
                                 aadhaarNumber = aadhaarNumber,
+                                dateOfBirth = dateOfBirth,
                                 pendingAvatarUri = pendingAvatarUri,
                                 clearAvatar = clearAvatarFlag,
                                 designation = if (canEditOwnDesignation) designationInput else null,
@@ -418,6 +458,28 @@ fun ProfileScreen(
                             Text("Save Profile Changes")
                         }
                     }
+                }
+            }
+
+            if (showDobPicker) {
+                val dobPickerState = rememberDatePickerState()
+                DatePickerDialog(
+                    onDismissRequest = { showDobPicker = false },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                dobPickerState.selectedDateMillis?.let { millis ->
+                                    dateOfBirth = SimpleDateFormat("dd/MM/yyyy", Locale.US).format(Date(millis))
+                                }
+                                showDobPicker = false
+                            }
+                        ) { Text("Select") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showDobPicker = false }) { Text("Cancel") }
+                    }
+                ) {
+                    DatePicker(state = dobPickerState)
                 }
             }
 

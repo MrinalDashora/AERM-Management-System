@@ -21,7 +21,7 @@ android {
         targetSdk = 36
         versionCode = 11
         versionName = "1.9"
-        manifestPlaceholders["appLabel"] = "AMS v$versionName"
+        manifestPlaceholders["appLabel"] = "AMS"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -87,11 +87,19 @@ base {
     archivesName.set("AERM-AMS-v${android.defaultConfig.versionName}-code${android.defaultConfig.versionCode}")
 }
 
-// Secrets Gradle Plugin
+// Secrets Gradle Plugin — strictly excludes server-only SMTP secrets from ever entering BuildConfig
 secrets {
     propertiesFileName = ".env"
     defaultPropertiesFileName = ".env.example"
-    ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+    ignoreList.addAll(
+        listOf(
+            "FIREBASE_APPCHECK_DEBUG_TOKEN",
+            "SMTP_HOST",
+            "SMTP_PORT",
+            "SMTP_EMAIL",
+            "SMTP_APP_PASSWORD"
+        )
+    )
 }
 
 googleServices {

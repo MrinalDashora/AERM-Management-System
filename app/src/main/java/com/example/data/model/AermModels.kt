@@ -189,6 +189,9 @@ data class MemberSlot(
     val assignedEmail: String? = null,
     val claimedByUid: String = "",
     val createdByUid: String = "",
+    val createdByName: String = "",
+    val requestedByName: String = "",
+    val approvedByName: String = "",
     val workspaceAdminUids: List<String> = emptyList(),
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -217,6 +220,9 @@ data class WorkspaceMembership(
     val photoBase64: String? = null,
     val email: String = "",
     val allowedViewerUids: List<String> = emptyList(),
+    val requestedByName: String = "",
+    val approvedByName: String = "",
+    val addedByName: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -515,6 +521,8 @@ data class WorkspaceAnnouncement(
     val scope: String = "all_teams",
     val targetTeamId: String = "all",
     val targetTeamName: String = "All Teams",
+    val targetTeamIds: List<String> = emptyList(),
+    val targetTeamNames: List<String> = emptyList(),
     val authorUid: String = "",
     val authorName: String = "",
     val authorRole: String = MemberRole.ADMIN.key,
@@ -544,6 +552,9 @@ data class WorkspaceAnnouncement(
         return when (scope) {
             "all_teams" -> true
             "individual" -> uid in targetMemberUids
+            "multi_team" -> (uid in targetMemberUids) ||
+                targetTeamIds.any { tid -> member?.belongsToTeam(tid) == true } ||
+                (targetTeamId.isNotBlank() && member?.belongsToTeam(targetTeamId) == true)
             else -> member?.belongsToTeam(targetTeamId) == true
         }
     }
@@ -554,6 +565,10 @@ data class WorkspaceAnnouncement(
             if (targetMemberNames.isEmpty()) "Selected Member(s)"
             else if (targetMemberNames.size <= 2) "Direct: ${targetMemberNames.joinToString(", ")}"
             else "Direct: ${targetMemberNames.take(2).joinToString(", ")} +${targetMemberNames.size - 2}"
+        }
+        "multi_team" -> {
+            if (targetTeamNames.isNotEmpty()) targetTeamNames.joinToString(", ")
+            else targetTeamName.ifBlank { "Multiple Teams" }
         }
         else -> targetTeamName.ifBlank { "Department" }
     }
@@ -578,7 +593,8 @@ data class MemberPrivatePii(
 data class TaskCheckpoint(
     val id: String,
     val title: String,
-    val isDone: Boolean
+    val isDone: Boolean,
+    val completedBy: String = ""
 )
 
 @IgnoreExtraProperties
@@ -589,6 +605,8 @@ data class WorkspaceTask(
     val description: String = "",
     val teamId: String = "",
     val teamName: String = "",
+    val teamIds: List<String> = emptyList(),
+    val teamNames: List<String> = emptyList(),
     val assigneeUids: List<String> = emptyList(),
     val assigneeNames: List<String> = emptyList(),
     val allowedViewerUids: List<String> = emptyList(),
@@ -598,6 +616,7 @@ data class WorkspaceTask(
     val checkpointIds: List<String> = emptyList(),
     val checkpointTitles: List<String> = emptyList(),
     val checkpointDoneFlags: List<Boolean> = emptyList(),
+    val checkpointCompletedBy: List<String> = emptyList(),
     val acceptedByUids: List<String> = emptyList(),
     val acceptedAtByUid: Map<String, Long> = emptyMap(),
     val requiresAcceptance: Boolean = false,
@@ -614,9 +633,19 @@ data class WorkspaceTask(
             TaskCheckpoint(
                 id = checkpointIds[i],
                 title = checkpointTitles.getOrElse(i) { "Step ${i + 1}" },
-                isDone = checkpointDoneFlags.getOrElse(i) { false }
+                isDone = checkpointDoneFlags.getOrElse(i) { false },
+                completedBy = checkpointCompletedBy.getOrElse(i) { "" }
             )
         }
+
+    fun resolvedTeamIds(): List<String> =
+        (teamIds + listOfNotNull(teamId.takeIf { it.isNotBlank() })).distinct()
+
+    fun matchesTeam(filterTeamId: String): Boolean =
+        teamId == filterTeamId || filterTeamId in teamIds
+
+    fun displayTeamLabel(): String =
+        if (teamNames.size > 1) teamNames.joinToString(", ") else teamName
 
     fun progressFraction(): Float {
         if (checkpointDoneFlags.isEmpty()) {

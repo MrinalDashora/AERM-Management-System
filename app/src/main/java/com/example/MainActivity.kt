@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -51,18 +52,43 @@ import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private val _pendingDeepLink = MutableStateFlow<Pair<String, String>?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // App Check MUST be configured first before any Firebase calls or ViewModels
         configureAppCheck(this, intent)
+        captureNotificationDeepLink(intent)
         enableEdgeToEdge()
 
         setContent {
-            AermRootApp()
+            AermRootApp(
+                pendingDeepLinkFlow = _pendingDeepLink.asStateFlow(),
+                onConsumeDeepLink = { _pendingDeepLink.value = null }
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureNotificationDeepLink(intent)
+    }
+
+    private fun captureNotificationDeepLink(intent: Intent?) {
+        val type = intent?.getStringExtra(AermNotificationManager.EXTRA_NOTIF_TYPE)?.trim().orEmpty()
+        val refId = intent?.getStringExtra(AermNotificationManager.EXTRA_REFERENCE_ID)?.trim().orEmpty()
+        if (type.isNotBlank()) {
+            _pendingDeepLink.value = type to refId
+            intent?.removeExtra(AermNotificationManager.EXTRA_NOTIF_TYPE)
+            intent?.removeExtra(AermNotificationManager.EXTRA_REFERENCE_ID)
         }
     }
 }
@@ -77,10 +103,14 @@ private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
 }
 
 @Composable
-private fun AermRootApp() {
+private fun AermRootApp(
+    pendingDeepLinkFlow: StateFlow<Pair<String, String>?>,
+    onConsumeDeepLink: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
+    val pendingDeepLink by pendingDeepLinkFlow.collectAsStateWithLifecycle()
 
     val authUser by remember { Firebase.auth.authStateFlow() }
         .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
@@ -247,6 +277,8 @@ private fun AermRootApp() {
             AermTheme {
                 AermAppShell(
                     viewModel = workspaceViewModel,
+                    pendingDeepLink = pendingDeepLink,
+                    onConsumeDeepLink = onConsumeDeepLink,
                     onSignOut = {
                         AermNotificationManager.cancelAllBackgroundWork(context.applicationContext)
                         scope.launch {
